@@ -1,5 +1,6 @@
 require 'json'
 require 'securerandom'
+require 'digest/sha2'
 require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
@@ -73,27 +74,28 @@ module Citron
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
+      # API-only serving is supported; the bundled UI is used only when built.
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
-      raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
       app = new(path, **options)
       server = app.http(host, port, ui)
       yield server if block_given?
       url_host = host.include?(':') ? "[#{host}]" : host
-      warn "Citron chat UI at http://#{url_host}:#{port}/"
+      warn "Citron chat UI at http://#{url_host}:#{port}/" if ui
       server.start
     ensure
       app&.close
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, model_id: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
-      @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      raise ArgumentError, 'model id must not be empty' if @name.to_s.empty?
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
@@ -101,6 +103,8 @@ module Citron
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
       @slot = Mutex.new
       @created = Time.now.to_i
+      @last_tokens = 0
+      @fingerprint = Digest::SHA256.hexdigest([@name, @model.path, @capacity, @draft.to_s].join("\0"))[0, 12]
     end
 
     def close
@@ -109,9 +113,11 @@ module Citron
     end
 
     def http(host, port, ui)
-      server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
+      options = {BindAddress: host, Port: port, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
-          'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
+          'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm')}
+      options[:DocumentRoot] = ui if ui
+      server = WEBrick::HTTPServer.new(**options)
       %w[/v1 /props /slots /health /tools].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end
@@ -128,6 +134,13 @@ module Citron
                when '/props' then properties
                when '/tools' then []
                when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
+               when '/v1/status' then status
+               when '/v1/load'
+                 return error(res, 405, 'Use POST') unless method == 'POST'
+                 return load_model(res)
+               when '/v1/unload'
+                 return error(res, 405, 'Use POST') unless method == 'POST'
+                 return unload_model(req, res)
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{@name}" then model
                when '/v1/chat/completions', '/v1/completions'
@@ -152,8 +165,39 @@ module Citron
 
     private
 
+    def status
+      {status: 'ok', started: @created, model: @name, loaded: @cache.loaded?, live_tokens: @last_tokens,
+       fingerprint: @fingerprint, context_size: @capacity, draft: !@draft.nil?}
+    end
+
+    def load_model(res)
+      @slot.synchronize { @cache.load(sampling: @defaults) }
+      res.body = JSON.generate(status: 'loaded', loaded: @cache.loaded?)
+    end
+
+    def unload_model(req, res)
+      raw = req.query['wait']
+      wait = raw.nil? ? 0.0 : Float(raw)
+      raise ArgumentError, 'wait must be a nonnegative number of seconds' unless wait.finite? && wait >= 0 && wait <= 3600
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + wait
+      until @slot.try_lock
+        if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+          return error(res, 409, 'a turn is running; unload did not drain')
+        end
+        sleep 0.05
+      end
+      begin
+        @cache.close
+        @last_tokens = 0
+      ensure
+        @slot.unlock
+      end
+      res.body = JSON.generate(status: 'unloaded', loaded: @cache.loaded?)
+    end
+
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
+       loaded: @cache.loaded?, fingerprint: @fingerprint,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
@@ -224,6 +268,7 @@ module Citron
         @slot.synchronize do
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
           stats = timings.to_h
+          @last_tokens = stats[:cache_n] + stats[:prompt_n] + stats[:predicted_n]
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])

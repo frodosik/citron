@@ -23,6 +23,17 @@ module Citron
       release_graph
     end
 
+    def loaded? = !@target.nil?
+
+    # Allocate the model and verifier graphs without a prompt. The HTTP server
+    # exposes this as POST /v1/load, so the arbiter owns loading before a request.
+    def load(sampling:)
+      return if loaded?
+      bind(sampling, nil)
+      @key = nil
+      @cached_tokens = 0
+    end
+
     private def release_graph
       @lifetime&.close
       @lifetime = @configuration = @target = @drafter = nil
