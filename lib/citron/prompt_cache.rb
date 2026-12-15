@@ -6,6 +6,7 @@ module Citron
   class PromptCache
     SPACING = 8192
     MAX_CHECKPOINTS = 32
+    SESSION_MAGIC = "CITRON-KV\x01".b
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
@@ -15,6 +16,7 @@ module Citron
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
       @checkpoints = {}
+      @restored = false
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
     end
 
@@ -25,6 +27,8 @@ module Citron
 
     def loaded? = !@target.nil?
 
+    def live_tokens = @target ? @target.tokens.size : 0
+
     # Allocate the model and verifier graphs without a prompt. The HTTP server
     # exposes this as POST /v1/load, so the arbiter owns loading before a request.
     def load(sampling:)
@@ -32,16 +36,106 @@ module Citron
       bind(sampling, nil)
       @key = nil
       @cached_tokens = 0
+      @restored = false
     end
 
     private def release_graph
       @lifetime&.close
       @lifetime = @configuration = @target = @drafter = nil
       @checkpoints = {}
+      @restored = false
+    end
+
+    # Persist the live conversation. The target KV is written as a stream of
+    # length-prefixed chunks; the smaller token/recurrent/draft snapshots are
+    # serialized with Marshal. The file is published with rename so the arbiter
+    # never indexes a partially written session.
+    def save_session(path, fingerprint:)
+      raise ArgumentError, 'model is not loaded' unless @target
+      tokens = @target.tokens.dup
+      raise ArgumentError, 'no live conversation to save' if tokens.empty?
+      metadata = {version: 1, fingerprint: fingerprint, capacity: @capacity, configuration: @configuration,
+                  tokens: tokens, target: @target.snapshot, draft: @drafter&.snapshot,
+                  kv_bytes: @target.kv_bytes(tokens.size)}
+      temporary = "#{path}.tmp.#{Process.pid}.#{rand(1 << 32)}"
+      begin
+        File.open(temporary, 'wb') do |file|
+          file.write(SESSION_MAGIC)
+          Marshal.dump(metadata, file)
+          if @target.respond_to?(:each_kv)
+            @target.each_kv(tokens.size) do |chunk|
+              file.write([chunk.bytesize].pack('Q<'))
+              file.write(chunk)
+            end
+          else
+            @target.transfer_kv(tokens.size).each do |chunk|
+              file.write([chunk.bytesize].pack('Q<'))
+              file.write(chunk)
+            end
+          end
+          file.flush
+          file.fsync
+        end
+        File.rename(temporary, path)
+        [tokens.size, File.size(path)]
+      ensure
+        File.unlink(temporary) if File.exist?(temporary)
+      end
+    end
+
+    # Load a saved conversation into the graph the server built with /v1/load.
+    # The file is rejected if the model, capacity, draft or graph configuration
+    # differs: those layouts cannot be reinterpreted safely.
+    def restore_session(path, fingerprint:)
+      raise ArgumentError, 'model is not loaded' unless @target
+      bytes = File.size(path)
+      File.open(path, 'rb') do |file|
+        raise ArgumentError, 'not a Citron session file' unless file.read(SESSION_MAGIC.bytesize) == SESSION_MAGIC
+        metadata = Marshal.load(file)
+        raise ArgumentError, 'unsupported session version' unless metadata.is_a?(Hash) && metadata[:version] == 1
+        raise ArgumentError, 'session belongs to another model' unless metadata[:fingerprint] == fingerprint
+        raise ArgumentError, 'session capacity mismatch' unless metadata[:capacity] == @capacity
+        raise ArgumentError, 'session graph configuration mismatch' unless metadata[:configuration] == @configuration
+        draft = metadata[:draft]
+        raise ArgumentError, 'session draft configuration mismatch' unless draft.nil? == @drafter.nil?
+        tokens = metadata[:tokens]
+        raise ArgumentError, 'invalid session tokens' unless tokens.is_a?(Array) && tokens.size <= @capacity
+        expected = metadata[:kv_bytes]
+        total = 0
+        chunks = Enumerator.new do |out|
+          while (packed = file.read(8))
+            raise ArgumentError, 'truncated session KV' unless packed.bytesize == 8
+            size = packed.unpack1('Q<')
+            chunk = file.read(size)
+            raise ArgumentError, 'truncated session KV' unless chunk && chunk.bytesize == size
+            total += size
+            out << chunk
+          end
+        end
+        @target.transfer_kv(tokens.size, chunks)
+        raise ArgumentError, 'session KV length mismatch' unless total == expected
+        raise ArgumentError, 'trailing session data' unless file.eof?
+        @target.tokens.replace(tokens)
+        @target.rewind(tokens.size, metadata[:target])
+        @drafter&.rewind(draft)
+        @checkpoints = {}
+        @key = nil
+        @cached_tokens = tokens.size
+        @restored = true
+        [tokens.size, bytes]
+      end
     end
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
+      if @restored
+        # A restored graph is only valid for the configuration it was saved
+        # with. A different sampling config needs a fresh graph; do not park the
+        # incompatible GPU layout.
+        release_graph if configuration_key(sampling) != @configuration
+        @key = key
+        @restored = false
+      end
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
@@ -104,6 +198,12 @@ module Citron
     end
 
     private
+
+    def configuration_key(sampling)
+      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
+      [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
+    end
 
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.

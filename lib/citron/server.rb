@@ -1,6 +1,7 @@
 require 'json'
 require 'securerandom'
 require 'digest/sha2'
+require 'uri'
 require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
@@ -87,7 +88,8 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, model_id: nil, **sampling_options)
+                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, model_id: nil,
+                   slot_save_path: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -97,6 +99,7 @@ module Citron
       @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       raise ArgumentError, 'model id must not be empty' if @name.to_s.empty?
       @draft, @gpu_index = draft, gpu_index
+      @slot_save_path = slot_save_path && File.expand_path(slot_save_path)
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
@@ -134,6 +137,9 @@ module Citron
                when '/props' then properties
                when '/tools' then []
                when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
+               when '/slots/0'
+                 return error(res, 405, 'Use POST') unless method == 'POST'
+                 return slot_action(req, res)
                when '/v1/status' then status
                when '/v1/load'
                  return error(res, 405, 'Use POST') unless method == 'POST'
@@ -170,13 +176,53 @@ module Citron
        fingerprint: @fingerprint, context_size: @capacity, draft: !@draft.nil?}
     end
 
+    def query_parameters(req)
+      raw = req.respond_to?(:query_string) ? req.query_string.to_s : ''
+      return URI.decode_www_form(raw).to_h unless raw.empty?
+      query = req.respond_to?(:query) ? req.query : nil
+      query.respond_to?(:to_h) ? query.to_h : {}
+    end
+
     def load_model(res)
       @slot.synchronize { @cache.load(sampling: @defaults) }
       res.body = JSON.generate(status: 'loaded', loaded: @cache.loaded?)
     end
 
+    # vram-mux's slot protocol: POST /slots/0?action=save|restore with a
+    # basename in the body. The response uses llama.cpp's count field names so
+    # the arbiter's existing save/restore accounting works unchanged.
+    def slot_action(req, res)
+      data = req.body.to_s.empty? ? {} : JSON.parse(req.body.to_s)
+      raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
+      return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
+      action = query_parameters(req)['action'] || data['action']
+      raise ArgumentError, 'action must be save or restore' unless %w[save restore].include?(action)
+      filename = data['filename']
+      raise ArgumentError, 'filename is required' unless filename.is_a?(String) && !filename.empty?
+      raise ArgumentError, 'filename must be a basename' unless File.basename(filename) == filename && !%w[. ..].include?(filename)
+      raise ArgumentError, 'slot save path is not configured' unless @slot_save_path
+      path = File.join(@slot_save_path, filename)
+      return error(res, 404, 'session file not found') if action == 'restore' && !File.file?(path)
+      @slot.synchronize do
+        return error(res, 503, 'model is not loaded') unless @cache.loaded?
+        if action == 'save'
+          tokens, bytes = @cache.save_session(path, fingerprint: @fingerprint)
+          @last_tokens = tokens
+          res.body = JSON.generate(n_saved: tokens, n_written: bytes, filename: filename)
+        else
+          tokens, bytes = @cache.restore_session(path, fingerprint: @fingerprint)
+          @last_tokens = tokens
+          res.body = JSON.generate(n_restored: tokens, n_read: bytes, filename: filename)
+        end
+      end
+    rescue JSON::ParserError
+      error(res, 400, 'Invalid JSON')
+    rescue ArgumentError => e
+      error(res, 400, e.message)
+    end
+
     def unload_model(req, res)
-      raw = req.query['wait']
+      raw = query_parameters(req)['wait']
       wait = raw.nil? ? 0.0 : Float(raw)
       raise ArgumentError, 'wait must be a nonnegative number of seconds' unless wait.finite? && wait >= 0 && wait <= 3600
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + wait

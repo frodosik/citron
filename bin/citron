@@ -66,6 +66,9 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-ram must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
+  opts.on('--slot-save-path DIR', 'Directory for /slots/0?action=save|restore session files') do |dir|
+    server_options[:slot_save_path] = dir
+  end
 
   opts.separator ''
   opts.separator 'Stdin generation options'

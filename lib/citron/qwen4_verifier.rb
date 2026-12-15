@@ -282,6 +282,12 @@ module Citron
       @active.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
     end
 
+    # Read each KV chunk to the host in order, used by the streaming session
+    # writer rather than holding one array of every layer's cache.
+    def each_kv(tokens)
+      @active.each { |g,ctx,_| g.each_kv(ctx,tokens) { |chunk| yield chunk } }
+    end
+
     def snapshot
       if @deferred_restore
         Compute.check(Compute.run_chain(@chain,@active.size-1,@deferred_restore))

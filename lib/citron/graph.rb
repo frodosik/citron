@@ -70,6 +70,15 @@ module Citron
       end
     end
 
+    # Yield each occupied KV chunk instead of materializing the whole
+    # conversation on the host; the disk session writer uses this to stream.
+    def each_kv(ctx, tokens)
+      @kv_layout.each do |offset,stride,ratio|
+        n = (tokens/ratio)*stride*4
+        yield Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,nil)
+      end
+    end
+
     attr_accessor :workspace_bytes
 
     def shader_path(name)

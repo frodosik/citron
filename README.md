@@ -85,6 +85,26 @@ Without `--listen`, Citron reads a prompt from stdin and writes its response to 
 echo 'What is the purpose of HTTP caching?' | bin/citron --model "$model"
 ```
 
+### Disk-persisted sessions (fork additions)
+
+This fork can save and restore the live conversation's KV/recurrent/DFlash state
+to disk instead of losing it when `/v1/unload` releases the graph.
+
+```sh
+bin/citron --listen --model "$model" --slot-save-path /path/to/sessions
+curl -X POST 'http://127.0.0.1:8080/slots/0?action=save' \
+  -H 'Content-Type: application/json' -d '{"model":"...","filename":"conversation.session"}'
+curl -X POST 'http://127.0.0.1:8080/slots/0?action=restore' \
+  -H 'Content-Type: application/json' -d '{"model":"...","filename":"conversation.session"}'
+```
+
+A restore requires `/v1/load` to have rebuilt the graph with a compatible
+sampling configuration. The API is designed for vram-mux's slot protocol; see
+[docs/disk-kv-cache.md](docs/disk-kv-cache.md) for the state layout, file format,
+compatibility rules, measurements and limitations. The fork also adds `--model-id`,
+`GET /v1/status`, `POST /v1/load` and `POST /v1/unload?wait=N` for the same
+integration.
+
 ## Frequently Asked Questions
 
 ### Any plan to support other models or video cards?
