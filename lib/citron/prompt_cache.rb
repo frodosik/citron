@@ -1,4 +1,5 @@
 require_relative 'generation'
+require_relative 'session_codec'
 
 module Citron
   # One resident sequence. The token history describes the KV actually written on
@@ -6,7 +7,7 @@ module Citron
   class PromptCache
     SPACING = 8192
     MAX_CHECKPOINTS = 32
-    SESSION_MAGIC = "CITRON-KV\x01".b
+    SESSION_MAGIC = "CITRON-KV\x02".b
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
@@ -54,14 +55,14 @@ module Citron
       raise ArgumentError, 'model is not loaded' unless @target
       tokens = @target.tokens.dup
       raise ArgumentError, 'no live conversation to save' if tokens.empty?
-      metadata = {version: 1, fingerprint: fingerprint, capacity: @capacity, configuration: @configuration,
+      metadata = {version: 2, fingerprint: fingerprint, capacity: @capacity, configuration: @configuration,
                   tokens: tokens, target: @target.snapshot, draft: @drafter&.snapshot,
                   kv_bytes: @target.kv_bytes(tokens.size)}
       temporary = "#{path}.tmp.#{Process.pid}.#{rand(1 << 32)}"
       begin
         File.open(temporary, 'wb') do |file|
           file.write(SESSION_MAGIC)
-          Marshal.dump(metadata, file)
+          SessionCodec.dump(metadata, file)
           if @target.respond_to?(:each_kv)
             @target.each_kv(tokens.size) do |chunk|
               file.write([chunk.bytesize].pack('Q<'))
@@ -91,8 +92,8 @@ module Citron
       bytes = File.size(path)
       File.open(path, 'rb') do |file|
         raise ArgumentError, 'not a Citron session file' unless file.read(SESSION_MAGIC.bytesize) == SESSION_MAGIC
-        metadata = Marshal.load(file)
-        raise ArgumentError, 'unsupported session version' unless metadata.is_a?(Hash) && metadata[:version] == 1
+        metadata = SessionCodec.load(file)
+        raise ArgumentError, 'unsupported session version' unless metadata.is_a?(Hash) && metadata[:version] == 2
         raise ArgumentError, 'session belongs to another model' unless metadata[:fingerprint] == fingerprint
         raise ArgumentError, 'session capacity mismatch' unless metadata[:capacity] == @capacity
         raise ArgumentError, 'session graph configuration mismatch' unless metadata[:configuration] == @configuration
