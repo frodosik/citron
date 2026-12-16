@@ -100,6 +100,8 @@ class SlotE2ETest < Minitest::Test
         assert_operator saved['n_written'], :>, 0
         assert File.file?(File.join(dir, 'e2e.session')), 'session state file must exist'
         assert File.file?(File.join(dir, 'e2e.session.kv')), 'append-only KV log must exist'
+        refute_empty Dir.glob(File.join(dir, 'e2e.session.ckpt.*')),
+                     'turn-boundary checkpoints must be persisted beside the session'
       end
 
       # Second model: restore the saved conversation through the slot protocol.
