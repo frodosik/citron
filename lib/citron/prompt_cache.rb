@@ -7,8 +7,15 @@ module Citron
   class PromptCache
     SPACING = 8192
     MAX_CHECKPOINTS = 32
-    SESSION_MAGIC = "CITRON-KV\x02".b
+    SESSION_MAGIC = "CITRON-KV\x03".b
     CHECKPOINT_MAGIC = "CITRON-CKPT\x01".b
+    # Append-only KV log record types. A record carries its KV entry index and
+    # the token offset it starts at; RESET discards everything before it so a
+    # divergent history can rewrite the log without touching the committed
+    # prefix of a previous session.
+    KV_RECORD = 0
+    KV_RESET = 1
+    KV_RECORD_HEADER = 25
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
@@ -48,85 +55,107 @@ module Citron
       @restored = false
     end
 
-    # Persist the live conversation. The target KV is written as a stream of
-    # length-prefixed chunks; the smaller token/recurrent/draft snapshots are
-    # serialized with Marshal. The file is published with rename so the arbiter
-    # never indexes a partially written session.
+    # Persist the live conversation. The target KV is an append-only log of
+    # length-tagged records in "#{path}.kv": a save reads only the KV added
+    # since the previous save and appends it, never rewriting the whole KV.
+    # The small session state file (which carries the manifest: committed KV
+    # size, token count and generation) is written to a temporary file and
+    # renamed last, so it is the atomic commit point: a crash mid-append leaves
+    # the previous commit restorable, and the uncommitted tail is discarded by
+    # the next save. The token/recurrent/draft snapshots are serialized with
+    # SessionCodec.
     def save_session(path, fingerprint:)
       raise ArgumentError, 'model is not loaded' unless @target
       tokens = @target.tokens.dup
       raise ArgumentError, 'no live conversation to save' if tokens.empty?
-      metadata = {version: 2, fingerprint: fingerprint, capacity: @capacity, configuration: @configuration,
-                  tokens: tokens, target: @target.snapshot, draft: @drafter&.snapshot,
-                  kv_bytes: @target.kv_bytes(tokens.size)}
+      kv_path = "#{path}.kv"
+      kv_bytes = @target.kv_bytes(tokens.size)
+      previous = read_manifest(path, fingerprint)
+      # Only trust the log up to the committed size; a larger file holds an
+      # uncommitted tail from a crashed save, a smaller one is unusable.
+      committed = previous && File.file?(kv_path) && File.size(kv_path) >= previous[:kv_size] ?
+                  previous[:kv_size] : 0
+      # Appending is lossless only while the live token history still extends
+      # the committed one: a rewind with different tokens changes the prefix KV.
+      incremental = !previous.nil? && committed == previous[:kv_size] &&
+                    tokens.size >= previous[:tokens].size &&
+                    tokens.first(previous[:tokens].size) == previous[:tokens]
       temporary = "#{path}.tmp.#{Process.pid}.#{rand(1 << 32)}"
       begin
+        File.open(kv_path, File.exist?(kv_path) ? 'rb+' : 'wb+') do |kv|
+          # Discard any uncommitted tail and continue appending at the commit
+          # point; truncate leaves the position at the start of the file.
+          kv.truncate(committed)
+          kv.seek(committed)
+          kv.write([KV_RESET,0,0,0].pack('CQ<Q<Q<')) unless incremental
+          from = incremental ? previous[:tokens].size : 0
+          entry = 0
+          @target.each_kv(tokens.size, from: from) do |chunk|
+            # Empty deltas add nothing; a full save keeps every entry index on
+            # record so the log always describes the complete layout.
+            unless incremental && chunk.empty?
+              kv.write([KV_RECORD,entry,from,chunk.bytesize].pack('CQ<Q<Q<'))
+              kv.write(chunk)
+            end
+            entry += 1
+          end
+          kv.flush
+          kv.fsync
+        end
+        metadata = {version: 3, fingerprint: fingerprint, capacity: @capacity, configuration: @configuration,
+                    tokens: tokens, target: @target.snapshot, draft: @drafter&.snapshot,
+                    kv_bytes: kv_bytes, kv_size: File.size(kv_path),
+                    generation: previous ? previous[:generation] + 1 : 1}
         File.open(temporary, 'wb') do |file|
           file.write(SESSION_MAGIC)
           SessionCodec.dump(metadata, file)
-          if @target.respond_to?(:each_kv)
-            @target.each_kv(tokens.size) do |chunk|
-              file.write([chunk.bytesize].pack('Q<'))
-              file.write(chunk)
-            end
-          else
-            @target.transfer_kv(tokens.size).each do |chunk|
-              file.write([chunk.bytesize].pack('Q<'))
-              file.write(chunk)
-            end
-          end
           file.flush
           file.fsync
         end
         File.rename(temporary, path)
         persist_checkpoints(path, fingerprint)
-        [tokens.size, File.size(path)]
+        [tokens.size, File.size(path) + File.size(kv_path)]
       ensure
         File.unlink(temporary) if File.exist?(temporary)
       end
     end
 
     # Load a saved conversation into the graph the server built with /v1/load.
-    # The file is rejected if the model, capacity, draft or graph configuration
-    # differs: those layouts cannot be reinterpreted safely.
+    # The session is rejected if the model, capacity, draft or graph configuration
+    # differs: those layouts cannot be reinterpreted safely. Only the committed
+    # prefix of the KV log is replayed; an uncommitted tail from a crashed save
+    # is ignored.
     def restore_session(path, fingerprint:)
       raise ArgumentError, 'model is not loaded' unless @target
-      bytes = File.size(path)
-      File.open(path, 'rb') do |file|
+      kv_path = "#{path}.kv"
+      bytes = File.size(path) + (File.file?(kv_path) ? File.size(kv_path) : 0)
+      metadata = File.open(path, 'rb') do |file|
         raise ArgumentError, 'not a Citron session file' unless file.read(SESSION_MAGIC.bytesize) == SESSION_MAGIC
-        metadata = SessionCodec.load(file)
-        raise ArgumentError, 'unsupported session version' unless metadata.is_a?(Hash) && metadata[:version] == 2
-        raise ArgumentError, 'session belongs to another model' unless metadata[:fingerprint] == fingerprint
-        raise ArgumentError, 'session capacity mismatch' unless metadata[:capacity] == @capacity
-        raise ArgumentError, 'session graph configuration mismatch' unless metadata[:configuration] == @configuration
-        draft = metadata[:draft]
-        raise ArgumentError, 'session draft configuration mismatch' unless draft.nil? == @drafter.nil?
-        tokens = metadata[:tokens]
-        raise ArgumentError, 'invalid session tokens' unless tokens.is_a?(Array) && tokens.size <= @capacity
-        expected = metadata[:kv_bytes]
-        total = 0
-        chunks = Enumerator.new do |out|
-          while (packed = file.read(8))
-            raise ArgumentError, 'truncated session KV' unless packed.bytesize == 8
-            size = packed.unpack1('Q<')
-            chunk = file.read(size)
-            raise ArgumentError, 'truncated session KV' unless chunk && chunk.bytesize == size
-            total += size
-            out << chunk
-          end
-        end
-        @target.transfer_kv(tokens.size, chunks)
-        raise ArgumentError, 'session KV length mismatch' unless total == expected
-        raise ArgumentError, 'trailing session data' unless file.eof?
-        @target.tokens.replace(tokens)
-        @target.rewind(tokens.size, metadata[:target])
-        @drafter&.rewind(draft)
-        @checkpoints = load_checkpoints(path, fingerprint)
-        @key = nil
-        @cached_tokens = tokens.size
-        @restored = true
-        [tokens.size, bytes]
+        SessionCodec.load(file)
       end
+      raise ArgumentError, 'unsupported session version' unless metadata.is_a?(Hash) && metadata[:version] == 3
+      raise ArgumentError, 'session belongs to another model' unless metadata[:fingerprint] == fingerprint
+      raise ArgumentError, 'session capacity mismatch' unless metadata[:capacity] == @capacity
+      raise ArgumentError, 'session graph configuration mismatch' unless metadata[:configuration] == @configuration
+      draft = metadata[:draft]
+      raise ArgumentError, 'session draft configuration mismatch' unless draft.nil? == @drafter.nil?
+      tokens = metadata[:tokens]
+      raise ArgumentError, 'invalid session tokens' unless tokens.is_a?(Array) && tokens.size <= @capacity
+      expected = metadata[:kv_bytes]
+      committed = metadata[:kv_size]
+      raise ArgumentError, 'invalid session manifest' unless committed.is_a?(Integer) && !committed.negative?
+      raise ArgumentError, 'truncated session KV file' unless File.file?(kv_path) && File.size(kv_path) >= committed
+      chunks, total = replay_kv(kv_path, committed)
+      raise ArgumentError, 'session KV length mismatch' unless total == expected
+      @target.transfer_kv(tokens.size, chunks)
+      @target.tokens.replace(tokens)
+      @target.rewind(tokens.size, metadata[:target])
+      @drafter&.rewind(draft)
+      @checkpoints = load_checkpoints(path, fingerprint)
+      @key = nil
+      @cached_tokens = tokens.size
+      @restored = true
+      [tokens.size, bytes]
     end
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
@@ -300,6 +329,55 @@ module Citron
         (@checkpoints.size >= MAX_CHECKPOINTS || (@checkpoints.size+1)*bytes + parked_bytes > @budget)
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = [@target.snapshot,@drafter&.snapshot]
+    end
+
+    # The session state file doubles as the manifest: it is small, rewritten on
+    # every save and renamed atomically last, which makes it the single commit
+    # point for the append-only KV log beside it. A stale, corrupt or
+    # incompatible manifest simply forces a full rewrite of the log.
+    def read_manifest(path, fingerprint)
+      return nil unless File.file?(path)
+      File.open(path, 'rb') do |file|
+        return nil unless file.read(SESSION_MAGIC.bytesize) == SESSION_MAGIC
+        metadata = SessionCodec.load(file)
+        return nil unless metadata.is_a?(Hash) && metadata[:version] == 3
+        return nil unless metadata[:fingerprint] == fingerprint
+        return nil unless metadata[:capacity] == @capacity
+        return nil unless metadata[:configuration] == @configuration
+        return nil unless metadata[:tokens].is_a?(Array)
+        return nil unless metadata[:kv_size].is_a?(Integer) && !metadata[:kv_size].negative?
+        return nil unless metadata[:generation].is_a?(Integer) && metadata[:generation].positive?
+        metadata
+      end
+    rescue StandardError
+      nil
+    end
+
+    # Replay the committed prefix of the append-only KV log into one chunk per
+    # entry. Records past the committed size are an uncommitted tail from a
+    # crashed save and are never read; a record straddling the commit point is
+    # uncommitted and stops the replay.
+    def replay_kv(kv_path, committed)
+      chunks, total = [], 0
+      File.open(kv_path, 'rb') do |file|
+        while (start = file.pos) < committed
+          header = file.read(KV_RECORD_HEADER)
+          break unless header && header.bytesize == KV_RECORD_HEADER
+          break if start + KV_RECORD_HEADER > committed
+          type, entry, _from, size = header.unpack('CQ<Q<Q<')
+          break if start + KV_RECORD_HEADER + size > committed
+          raise ArgumentError, 'unknown session KV record type' unless [KV_RECORD, KV_RESET].include?(type)
+          if type == KV_RESET
+            chunks, total = [], 0
+            next
+          end
+          chunk = file.read(size)
+          raise ArgumentError, 'truncated session KV' unless chunk && chunk.bytesize == size
+          chunks[entry] = (chunks[entry] || +''.b).b << chunk
+          total += size
+        end
+      end
+      [Enumerator.new { |out| chunks.each_with_index { |chunk, i| out << (chunk || +''.b) } }, total]
     end
 
     # Checkpoint files live beside the session file, one per turn-boundary

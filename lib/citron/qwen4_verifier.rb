@@ -283,9 +283,10 @@ module Citron
     end
 
     # Read each KV chunk to the host in order, used by the streaming session
-    # writer rather than holding one array of every layer's cache.
-    def each_kv(tokens)
-      @active.each { |g,ctx,_| g.each_kv(ctx,tokens) { |chunk| yield chunk } }
+    # writer rather than holding one array of every layer's cache. `from` yields
+    # only the KV added since token offset `from`, for incremental saves.
+    def each_kv(tokens, from: 0)
+      @active.each { |g,ctx,_| g.each_kv(ctx,tokens,from: from) { |chunk| yield chunk } }
     end
 
     def snapshot

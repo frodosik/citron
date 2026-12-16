@@ -72,10 +72,14 @@ module Citron
 
     # Yield each occupied KV chunk instead of materializing the whole
     # conversation on the host; the disk session writer uses this to stream.
-    def each_kv(ctx, tokens)
+    # `from` skips the rows below a token offset, so an incremental save reads
+    # only the KV added since the previous save. Rows are position-indexed:
+    # entry rows start at `from/ratio` (integer division, matching kv_bytes).
+    def each_kv(ctx, tokens, from: 0)
       @kv_layout.each do |offset,stride,ratio|
-        n = (tokens/ratio)*stride*4
-        yield Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,nil)
+        first = from / ratio
+        n = (tokens/ratio - first)*stride*4
+        yield Compute.transfer_kv(ctx,(offset + first*stride)*4,@kv_scratch.first*4,@kv_scratch.last*4,n,nil)
       end
     end
 
