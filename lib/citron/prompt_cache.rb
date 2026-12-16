@@ -8,6 +8,7 @@ module Citron
     SPACING = 8192
     MAX_CHECKPOINTS = 32
     SESSION_MAGIC = "CITRON-KV\x02".b
+    CHECKPOINT_MAGIC = "CITRON-CKPT\x01".b
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
@@ -78,6 +79,7 @@ module Citron
           file.fsync
         end
         File.rename(temporary, path)
+        persist_checkpoints(path, fingerprint)
         [tokens.size, File.size(path)]
       ensure
         File.unlink(temporary) if File.exist?(temporary)
@@ -119,7 +121,7 @@ module Citron
         @target.tokens.replace(tokens)
         @target.rewind(tokens.size, metadata[:target])
         @drafter&.rewind(draft)
-        @checkpoints = {}
+        @checkpoints = load_checkpoints(path, fingerprint)
         @key = nil
         @cached_tokens = tokens.size
         @restored = true
@@ -298,6 +300,54 @@ module Citron
         (@checkpoints.size >= MAX_CHECKPOINTS || (@checkpoints.size+1)*bytes + parked_bytes > @budget)
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = [@target.snapshot,@drafter&.snapshot]
+    end
+
+    # Checkpoint files live beside the session file, one per turn-boundary
+    # position, so vram-mux can score and evict them model-agnostically.
+    def persist_checkpoints(path, fingerprint)
+      Dir.glob("#{path}.ckpt.*").each { |stale| File.unlink(stale) }
+      stamp = Time.now.to_i
+      @checkpoints.each do |position, states|
+        target_state, draft_state = states
+        checkpoint_path = "#{path}.ckpt.#{position}"
+        temporary = "#{checkpoint_path}.tmp.#{Process.pid}.#{rand(1 << 32)}"
+        begin
+          File.open(temporary, 'wb') do |file|
+            file.write(CHECKPOINT_MAGIC)
+            SessionCodec.dump({version: 1, position: position, timestamp: stamp,
+                               key: @key, fingerprint: fingerprint}, file)
+            SessionCodec.dump(target_state, file)
+            SessionCodec.dump(draft_state, file)
+            file.flush
+            file.fsync
+          end
+          File.rename(temporary, checkpoint_path)
+        ensure
+          File.unlink(temporary) if File.exist?(temporary)
+        end
+      end
+    end
+
+    def load_checkpoints(path, fingerprint)
+      checkpoints = {}
+      Dir.glob("#{path}.ckpt.*").sort.each do |checkpoint_path|
+        next unless File.file?(checkpoint_path)
+        File.open(checkpoint_path, 'rb') do |file|
+          unless file.read(CHECKPOINT_MAGIC.bytesize) == CHECKPOINT_MAGIC
+            raise ArgumentError, 'not a Citron checkpoint file'
+          end
+          metadata = SessionCodec.load(file)
+          unless metadata.is_a?(Hash) && metadata[:version] == 1
+            raise ArgumentError, 'unsupported checkpoint version'
+          end
+          unless metadata[:fingerprint] == fingerprint
+            raise ArgumentError, 'checkpoint belongs to another model'
+          end
+          position = metadata[:position]
+          checkpoints[position] = [SessionCodec.load(file), SessionCodec.load(file)]
+        end
+      end
+      checkpoints
     end
   end
 end

@@ -69,6 +69,23 @@ class DiskCacheTest < Minitest::Test
     end
   end
 
+  def test_checkpoint_table_round_trips_to_disk
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'slot.session')
+      with_cache do |cache|
+        cache.generate([1, 2, 3, 4], 0, sampling: @sampling, seed: 1, reuse: true)
+        cache.save_session(path, fingerprint: 'model-fp')
+        assert File.exist?("#{path}.ckpt.3"), 'expected a turn-boundary checkpoint beside the session'
+      end
+      with_cache do |cache|
+        cache.load(sampling: @sampling)
+        cache.restore_session(path, fingerprint: 'model-fp')
+        checkpoints = cache.instance_variable_get(:@checkpoints)
+        assert_equal({3 => ['state@3', nil]}, checkpoints)
+      end
+    end
+  end
+
   def test_restore_rejects_a_different_model_or_graph_configuration
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'slot.session')
