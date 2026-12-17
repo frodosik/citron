@@ -87,8 +87,15 @@ echo 'What is the purpose of HTTP caching?' | bin/citron --model "$model"
 
 ### Disk-persisted sessions (fork additions)
 
-This fork can save and restore the live conversation's KV/recurrent/DFlash state
-to disk instead of losing it when `/v1/unload` releases the graph.
+**Why.** A model swap on one card wipes the KV cache, so returning to a long
+conversation pays a full prompt re-prefill — tens of seconds to minutes at
+100k–200k tokens. This fork persists the live conversation's KV/recurrent/DFlash
+state to disk and restores it, so a swap costs a disk read instead of a re-prefill.
+
+**What was added.** Lossless save/restore of session state (KV, recurrent, DFlash)
+via `/slots/0?action=save|restore`; an append-only KV log with an atomic manifest;
+turn-boundary checkpoints; a lossless session codec; and the vram-mux slot protocol
+(`--model-id`, `GET /v1/status`, `POST /v1/load`, `POST /v1/unload?wait=N`).
 
 ```sh
 bin/citron --listen --model "$model" --slot-save-path /path/to/sessions
@@ -99,11 +106,10 @@ curl -X POST 'http://127.0.0.1:8080/slots/0?action=restore' \
 ```
 
 A restore requires `/v1/load` to have rebuilt the graph with a compatible
-sampling configuration. The API is designed for vram-mux's slot protocol; see
+sampling configuration. A restore is a disk read that scales with conversation
+size (a 15k-token conversation restores in ~0.2 s). See
 [docs/disk-kv-cache.md](docs/disk-kv-cache.md) for the state layout, file format,
-compatibility rules, measurements and limitations. The fork also adds `--model-id`,
-`GET /v1/status`, `POST /v1/load` and `POST /v1/unload?wait=N` for the same
-integration.
+compatibility rules, measurements and limits.
 
 ## Frequently Asked Questions
 
