@@ -89,7 +89,7 @@ module Citron
     def compact_tap? = @shared_scratch && @device_features && @batch > 2048 && @tap
     def pinned_temporaries = compact_tap? ? super : super + [@tap].compact
 
-    def pack_temporaries(spans,base)
+    def pack_temporaries(spans,base,others = [])
       spans.fetch(@tap)[1] = @dispatches.size if compact_tap?
       super
     end
@@ -235,7 +235,7 @@ module Citron
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1}
+      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: !!lifetime, prompt_cache_layer: layers-1}
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
         groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
@@ -268,18 +268,26 @@ module Citron
       @tokens = [] if track
       @initial_history = embedding.checkpoint if track
       @position = 0
+      @rope = RotaryPositions.new
       @penalty_history = [] if sampling&.penalties?
     end
 
-    attr_reader :tokens
+    attr_reader :tokens, :images
     attr_writer :langfix_phase
+
+    # The encoder whose image tokens prompts may contain.
+    def images=(images)
+      @images = images
+      @rope = RotaryPositions.new(images)
+      @rope.sync(@tokens.first(@position)) if @tokens
+    end
 
     def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
 
-    def transfer_kv(tokens, data = nil)
-      reader = data&.each
-      @active.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
+    def transfer_kv(tokens, kv, stored_tokens = nil)
+      pos = 0
+      @active.each { |g,ctx,_| pos = g.transfer_kv(ctx,tokens,kv,stored_tokens,pos) }
     end
 
     # Read each KV chunk to the host in order, used by the streaming session
@@ -309,8 +317,10 @@ module Citron
       Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
       @tokens.slice!(position..)
       @position = position
+      # Restoring a parked session replaces the history, which may be longer.
+      @rope.sync(@tokens)
       @embedding.restore(history || @initial_history)
-      @penalty_history = @tokens.last(Sampling::HISTORY) if @penalty_history
+      @penalty_history = Images.plain(@tokens.last(Sampling::HISTORY)) if @penalty_history
       @pending = @deferred_restore = nil
     end
 
@@ -385,6 +395,7 @@ module Citron
           run(restore,false)
         end
         @position = pos+count
+        @rope.truncate(@position)
         @embedding.restore(history)
         # KV and pooled-key rows are indexed by absolute position. The causal
         # bound hides the discarded suffix until new tokens overwrite it.
@@ -417,26 +428,30 @@ module Citron
 
     def forward(ids,mode,head,checkpoint:false)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
-      @embedding.write_inputs(@active,ids)
+      @embedding.write_inputs(@active,ids,@images)
       positions = (@position...@position+ids.size).to_a.pack('L<*')
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
         arena[g.position*4,positions.bytesize] = positions
       end
+      raise 'rotary positions out of step' unless @rope.size == @position
+      Qwen4Embedding.write_rope(@active,@rope.append(ids),head:head)
+      # Penalties and the language phase see <|image_pad|> for image tokens.
+      plain = @images ? Images.plain(ids) : ids
       if @penalty_history
         if head
           graph,_,arena = @active.last
-          history = graph.write_penalty_history(arena,@penalty_history,ids)
+          history = graph.write_penalty_history(arena,@penalty_history,plain)
           @penalty_history = history unless @pending
         else
-          @penalty_history = (@penalty_history + ids.last(Sampling::HISTORY)).last(Sampling::HISTORY)
+          @penalty_history = (@penalty_history + plain.last(Sampling::HISTORY)).last(Sampling::HISTORY)
         end
       end
       if head && @langfix_phase
         graph,_,arena = @active.last
         # Verification may cross </think> in a suffix that is later rejected.
         phase = @pending ? @langfix_phase.dup : @langfix_phase
-        graph.write_langfix_phase(arena,phase,ids)
+        graph.write_langfix_phase(arena,phase,plain)
       end
       run(mode,head,checkpoint:checkpoint)
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH

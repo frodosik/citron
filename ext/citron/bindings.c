@@ -1,6 +1,8 @@
 #include "bindings.h"
 #include "weights.h"
 #include <string.h>
+#include <errno.h>
+#include <unistd.h>
 
 typedef struct {
     VALUE owner;
@@ -102,6 +104,25 @@ static VALUE buffer_write(VALUE self, VALUE offset, VALUE length, VALUE input) {
     return input;
 }
 
+// Both Metal's shared arena and Vulkan's mapped staging buffer are CPU accessible.
+void citron_transfer_file(int fd, int64_t pos, char *p, size_t left, int restore) {
+    if (pos < 0 || left > (size_t)(INT64_MAX - pos))
+        rb_raise(rb_eRangeError, "invalid session file range");
+    while (left) {
+        size_t size = left < (8 << 20) ? left : (8 << 20);
+        ssize_t n = restore ? pread(fd, p, size, pos) : pwrite(fd, p, size, pos);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            rb_sys_fail("transferring session KV");
+        if (!n)
+            rb_raise(rb_eIOError, "short session KV transfer");
+        pos += n;
+        p += n;
+        left -= n;
+    }
+}
+
 void Init_citron_native(void) {
     VALUE citron = rb_define_module("Citron");
     buffer_class = rb_define_class_under(citron, "Buffer", rb_cObject);
@@ -112,4 +133,5 @@ void Init_citron_native(void) {
     citron_init_compute(citron);
     citron_init_weights(citron);
     citron_init_vocab(citron);
+    citron_init_vision(citron);
 }

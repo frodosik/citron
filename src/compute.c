@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 23
+#define EXTRA_COMMANDS 29  /* modes 2..30, including wide prompt tails */
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
@@ -122,7 +122,10 @@ int citron_add_kernel(Compute *c, const uint32_t *code, size_t length) {
 }
 
 #define CHECK(call) do { rc = (call); if (rc != VK_SUCCESS) goto fail; } while (0)
-static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
+// CPU-written arenas and readback spans live in system memory: the arena is
+// copied to device memory by citron_upload, so staging it in VRAM would hold a
+// second copy there while it loads, and the CPU writes cached memory faster.
+static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
@@ -139,9 +142,7 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
         if (!(req.memoryTypeBits & (1u<<j)) || (properties & flags)!=flags) continue;
         int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
-        // The resident buffer handles GPU arithmetic. Readback spans also
-        // carry tens of KiB of features per accepted token back to the CPU.
-        int score=transfer ? 2*cached + !local : local;
+        int score=2*cached + !local;
         if (score>best) { i=j; best=score; }
     }
     if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -156,41 +157,54 @@ fail:
     return rc;
 }
 
-/* Match the board rather than just the Navi 31 PCI ID shared by several models. */
+/* Citron's matrix kernels are written for the RDNA3 fragment layout (RDNA4
+ * lays fragments out differently, #5). Product names identify RDNA3 under any
+ * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
+static int rdna3(const VkPhysicalDeviceProperties *props) {
+    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
+    if (props->vendorID != 0x1002) return 0;
+    for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i)
+        if (strstr(props->deviceName, names[i])) return 1;
+    return 0;
+}
+
+/* The GPU at index, or else the most preferred RDNA3 Radeon: an RX 7900 XTX
+ * (the target), then another discrete GPU, then an integrated one. */
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
-    VkResult rc;
-    do {
-        uint32_t count = 0;
-        rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
-        if (rc != VK_SUCCESS) return rc;
-        if (!count) break;
-        VkPhysicalDevice *devices = calloc(count, sizeof(*devices));
-        if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        rc = vkEnumeratePhysicalDevices(instance, &count, devices);
-        if (rc == VK_SUCCESS) {
-            for (uint32_t i = 0; i < count; ++i) {
-                if (index >= 0 && i != (uint32_t)index) continue;
-                vkGetPhysicalDeviceProperties(devices[i], props);
-                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
-                    *gpu = devices[i];
-                    free(devices);
-                    return VK_SUCCESS;
-                }
-                if (index >= 0) {
-                    snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX.", index, props->deviceName);
-                }
-            }
-        }
-        free(devices);
-    } while (rc == VK_INCOMPLETE);
+    uint32_t count = 0;
+    VkResult rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
     if (rc != VK_SUCCESS) return rc;
+    VkPhysicalDevice *devices = calloc(count ? count : 1, sizeof(*devices));
+    if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    rc = vkEnumeratePhysicalDevices(instance, &count, devices);
+    if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) { free(devices); return rc; }
+    int best = -1, best_rank = 3;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (index >= 0 && i != (uint32_t)index) continue;
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(devices[i], &p);
+        if (!rdna3(&p)) {
+            if (index >= 0)
+                snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
+                         "Vulkan GPU %u is %s. Citron requires an RDNA3 Radeon.", i, p.deviceName);
+            continue;
+        }
+        int rank = strstr(p.deviceName, "7900 XTX") ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 2;
+        if (rank < best_rank) { best = (int)i; best_rank = rank; *props = p; }
+    }
+    if (best >= 0) {
+        *gpu = devices[best];
+        error[0] = 0;
+        free(devices);
+        return VK_SUCCESS;
+    }
+    free(devices);
     if (!error[0]) {
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No Radeon RX 7900 XTX is visible to Vulkan");
+            strcpy(error, "No RDNA3 Radeon is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }
@@ -275,7 +289,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-    CHECK(create_mapped_buffer(c,bytes,0));
+    CHECK(create_mapped_buffer(c,bytes));
     if (shared_buffers>6) { rc=VK_ERROR_INITIALIZATION_FAILED; goto fail; }
     uint32_t bindings = c->bindings = (host_table_bytes ? 2 : 1) + shared_buffers;
     VkDescriptorSetLayoutBinding binding[8];
@@ -494,7 +508,7 @@ int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
     c->buffer=VK_NULL_HANDLE;
     c->memory=VK_NULL_HANDLE;
     c->mapped=NULL;
-    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes,1);
+    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes);
     if (rc==VK_SUCCESS)
         for (uint32_t i=0;i<count;i++)
             if (!(spans[i].device>>32))
@@ -530,58 +544,62 @@ void *citron_transfer_address(Compute *c,uint64_t offset,uint32_t bytes) {
     return host==UINT32_MAX ? NULL : (char *)c->mapped+host;
 }
 
-// Swap only occupied KV rows, through a bounded range of the host-visible staging buffer.
-int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t chunk, void *data, uint32_t bytes, int upload) {
-    uint32_t host = transfer_offset(c, scratch, chunk);
-    if (host == UINT32_MAX || !chunk || ((chunk | offset | bytes) & 3) ||
-        offset > c->bytes || bytes > c->bytes - offset) return VK_ERROR_INITIALIZATION_FAILED;
-    for (uint32_t pos = 0; pos < bytes;) {
-        uint32_t n = bytes - pos < chunk ? bytes - pos : chunk;
-        char *mapped = (char *)c->mapped + host, *payload = (char *)data + pos;
-        if (upload) memcpy(mapped, payload, n);
-        VkCommandBuffer cmd;
-        VkCommandBufferAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-        VkResult rc = vkAllocateCommandBuffers(c->device, &alloc, &cmd);
-        if (rc != VK_SUCCESS) return rc;
-        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-        rc = vkBeginCommandBuffer(cmd, &begin);
-        if (rc == VK_SUCCESS) {
-            memory_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                           VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-            VkBufferCopy copy = {upload ? host : offset+pos, upload ? offset+pos : host, n};
-            vkCmdCopyBuffer(cmd, upload ? c->buffer : c->local_buffer, upload ? c->local_buffer : c->buffer, 1, &copy);
-            memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_READ_BIT);
-            rc = vkEndCommandBuffer(cmd);
-        }
-        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
-        if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
-        if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
-        vkFreeCommandBuffers(c->device, c->commands, 1, &cmd);
-        if (rc != VK_SUCCESS) return rc;
-        if (!upload) memcpy(payload, mapped, n);
-        pos += n;
+// Copy one chunk of occupied KV rows between the device and mapped staging.
+int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t n, int upload) {
+    uint32_t host = transfer_offset(c, scratch, n);
+    if (host == UINT32_MAX || !n || ((n | offset) & 3) ||
+        offset > c->bytes || n > c->bytes - offset) return VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBuffer cmd;
+    VkCommandBufferAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkResult rc = vkAllocateCommandBuffers(c->device, &alloc, &cmd);
+    if (rc != VK_SUCCESS) return rc;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    rc = vkBeginCommandBuffer(cmd, &begin);
+    if (rc == VK_SUCCESS) {
+        memory_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkBufferCopy copy = {upload ? host : offset, upload ? offset : host, n};
+        vkCmdCopyBuffer(cmd, upload ? c->buffer : c->local_buffer, upload ? c->local_buffer : c->buffer, 1, &copy);
+        memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_READ_BIT);
+        rc = vkEndCommandBuffer(cmd);
     }
-    return VK_SUCCESS;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+    if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
+    vkFreeCommandBuffers(c->device, c->commands, 1, &cmd);
+    return rc;
 }
 
-void citron_input(Compute *c, uint64_t offset, uint32_t bytes) {
-    uint32_t host=transfer_offset(c,offset,bytes);
-    if (host==UINT32_MAX) { c->invalid_transfer=1; return; }
+// Upload n input ranges with one barrier on each side, rather than one per
+// range: a run's inputs (tokens, positions, PLE rows, rotary positions...)
+// are recorded together.
+void citron_inputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, unsigned n) {
+    VkBufferCopy local[16], shared[16];
+    unsigned nlocal = 0, nshared = 0;
+    if (n > 16) { c->invalid_transfer=1; return; }
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t host=transfer_offset(c,offsets[i],bytes[i]);
+        if (host==UINT32_MAX) { c->invalid_transfer=1; return; }
+        VkBufferCopy copy = {host, (uint32_t)offsets[i], bytes[i]};
+        if (offsets[i] >> 32) shared[nshared++] = copy; else local[nlocal++] = copy;
+    }
     // A shared input may reuse bytes just read by the preceding group's
     // compute dispatches or residual copy. Order the overwrite after both.
-    if (offset >> 32)
+    if (nshared)
         memory_barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkBufferCopy copy = {host, (uint32_t)offset, bytes};
-    vkCmdCopyBuffer(c->cmd, c->buffer, offset>>32 ? c->workspace : c->local_buffer, 1, &copy);
+    if (nlocal) vkCmdCopyBuffer(c->cmd, c->buffer, c->local_buffer, nlocal, local);
+    if (nshared) vkCmdCopyBuffer(c->cmd, c->buffer, c->workspace, nshared, shared);
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 }
+
+void citron_input(Compute *c, uint64_t offset, uint32_t bytes) { citron_inputs(c, &offset, &bytes, 1); }
 
 void citron_output(Compute *c, uint64_t offset, uint32_t bytes) {
     uint32_t host=transfer_offset(c,offset,bytes);

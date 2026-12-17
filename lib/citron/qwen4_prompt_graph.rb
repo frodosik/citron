@@ -80,14 +80,22 @@ module Citron
 
     # Record a full-size matrix schedule for the aligned part of a known
     # remainder. The final short schedule consumes real tokens only.
-    def self.tail_modes(batch, tokens=nil)
+    def self.tail_modes(batch, tokens=nil, cached:false)
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
-      [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+      modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+      return modes unless batch == 4096 && tokens
+      # A cached graph outlives its first prompt. Keep the largest aligned
+      # remainder and progressively smaller tiles to avoid repeated 32-row runs.
+      modes.concat([[batch-128,25],[1024,26],[256,27]])
+      # Keep every aligned remainder on matrix kernels, without changing the
+      # short schedules or recording extra commands for one-shot generation.
+      modes.concat([[2048,28],[512,29],[128,30]]) if cached
+      modes.uniq(&:first).sort_by { |width,_| -width }
     end
 
-    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,**options)
-      @tail_modes = self.class.tail_modes(batch,prompt_tokens)
+    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,**options)
+      @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if pass.positive?
@@ -181,22 +189,25 @@ module Citron
       address
     end
 
-    def pack_temporaries(spans, base)
+    # Largest first; a temporary goes below a placed one only if their
+    # lifetimes are disjoint in SPANS and in each of OTHERS (see Graph).
+    def pack_temporaries(spans, base, others = [])
       locations = {}
       regions = []
+      overlap = ->(x, y) { x && y && x.first <= y.last && y.first <= x.last }
       private_end = base
       base = (1 << 30) + @scratch_prefix.values.sum(&:last) if @shared_scratch
       stop = base
       spans.sort_by { |addr,(first,_)| [-@temporary.fetch(addr),first] }.each do |addr,(first,last)|
         size = @temporary.fetch(addr)
         start = base
-        regions.each do |offset,limit,from,to|
-          next if last < from || first > to
+        regions.each do |offset,limit,from,to,other|
+          next if (last < from || first > to) && others.none? { |o| overlap.(o[addr], o[other]) }
           break if start+size <= offset
           start = [start,limit].max
         end
         finish = start+size
-        regions.insert(regions.bsearch_index { |r| r.first >= start } || regions.size,[start,finish,first,last])
+        regions.insert(regions.bsearch_index { |r| r.first >= start } || regions.size,[start,finish,first,last,addr])
         locations[addr] = start
         stop = [stop,finish].max
       end
@@ -258,7 +269,7 @@ module Citron
       @shared_scratch ? super - [@ple_input] : super
     end
 
-    def pack_temporaries(spans,base)
+    def pack_temporaries(spans,base,others = [])
       spans.fetch(@ple_input)[0] = 0 if @shared_scratch && @ple_input
       super
     end
