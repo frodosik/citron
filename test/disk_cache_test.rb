@@ -1,5 +1,6 @@
 require 'minitest/autorun'
 require 'tmpdir'
+require_relative '../lib/citron/images'
 require_relative '../lib/citron/prompt_cache'
 
 class DiskCacheTest < Minitest::Test
@@ -10,6 +11,7 @@ class DiskCacheTest < Minitest::Test
   # reads only the rows added since a token offset.
   class Target
     attr_reader :tokens, :kv
+    attr_accessor :images
 
     def initialize
       @tokens, @kv = [], []
@@ -48,8 +50,25 @@ class DiskCacheTest < Minitest::Test
     @open = ->(*, **, &ready) { ready.call(Target.new) }
   end
 
-  def with_cache(ram_mib: 8192)
-    cache = Citron::PromptCache.new(nil, nil, 32768, sessions: 4, ram_mib: ram_mib)
+  # Records what a session save serializes and what a restore hands back, so
+  # the prepared-image round trip can be asserted without a GPU encoder.
+  class StubImages
+    attr_reader :saved, :restored
+
+    def save_entries(tokens)
+      @saved = tokens.select(&:negative?).map do |id|
+        {index: (-id - 1) / Citron::Images::SPAN, digest: 'd'.b, embeddings: 'emb'.b,
+         positions: [0, 1, 2].pack('L3'), n_pos: 3, count: 1}
+      end
+    end
+
+    def restore(entries)
+      @restored = entries
+    end
+  end
+
+  def with_cache(ram_mib: 8192, images: nil)
+    cache = Citron::PromptCache.new(nil, nil, 32768, sessions: 4, ram_mib: ram_mib, images: images)
     Citron::Qwen4Verifier.stub(:open, @open) { yield cache }
   ensure
     cache&.close
@@ -188,6 +207,44 @@ class DiskCacheTest < Minitest::Test
         assert_equal 5, tokens
         assert_equal committed + 25 + 4, File.size("#{path}.kv"),
                      'the next save must truncate the uncommitted tail and append the delta'
+      end
+    end
+  end
+
+  # D3: a vision session stores its prepared images; restore rebuilds them so
+  # the rope replays positions from the token history without re-encoding.
+  def test_vision_session_round_trips_prepared_images
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'vision.session')
+      saved = StubImages.new
+      with_cache(images: saved) do |cache|
+        cache.generate([-1, 2, 3], 0, sampling: @sampling, seed: 1, reuse: true)
+        tokens, = cache.save_session(path, fingerprint: 'model-fp')
+        assert_equal 2, tokens
+      end
+      restored = StubImages.new
+      with_cache(images: restored) do |cache|
+        cache.load(sampling: @sampling)
+        cache.restore_session(path, fingerprint: 'model-fp')
+        assert_equal 2, cache.live_tokens
+        assert_equal saved.saved, restored.restored, 'prepared images must round trip byte-for-byte'
+      end
+    end
+  end
+
+  # A vision session restored without an encoder cannot resolve its image
+  # tokens: reject before touching the graph.
+  def test_vision_session_without_an_encoder_is_rejected
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'vision.session')
+      with_cache(images: StubImages.new) do |cache|
+        cache.generate([-1, 2, 3], 0, sampling: @sampling, seed: 1, reuse: true)
+        cache.save_session(path, fingerprint: 'model-fp')
+      end
+      with_cache do |cache|
+        cache.load(sampling: @sampling)
+        error = assert_raises(ArgumentError) { cache.restore_session(path, fingerprint: 'model-fp') }
+        assert_match(/image tokens/, error.message)
       end
     end
   end

@@ -129,6 +129,7 @@ module Citron
       raise ArgumentError, 'no live conversation to save' if tokens.empty?
       kv_path = "#{path}.kv"
       kv_bytes = @target.kv_bytes(tokens.size)
+      images = @images&.save_entries(tokens)
       previous = read_manifest(path, fingerprint)
       # Only trust the log up to the committed size; a larger file holds an
       # uncommitted tail from a crashed save, a smaller one is unusable.
@@ -162,7 +163,7 @@ module Citron
           kv.fsync
         end
         metadata = {version: 3, fingerprint: fingerprint, capacity: @capacity, configuration: @configuration,
-                    tokens: tokens, target: @target.snapshot, draft: @drafter&.snapshot,
+                    tokens: tokens, target: @target.snapshot, draft: @drafter&.snapshot, images: images,
                     kv_bytes: kv_bytes, kv_size: File.size(kv_path),
                     generation: previous ? previous[:generation] + 1 : 1}
         File.open(temporary, 'wb') do |file|
@@ -200,6 +201,14 @@ module Citron
       raise ArgumentError, 'session draft configuration mismatch' unless draft.nil? == @drafter.nil?
       tokens = metadata[:tokens]
       raise ArgumentError, 'invalid session tokens' unless tokens.is_a?(Array) && tokens.size <= @capacity
+      # Image tokens resolve against the encoder; a vision session restores its
+      # prepared images before the rope replays positions from the token history.
+      if tokens.any?(&:negative?)
+        raise ArgumentError, 'session contains image tokens' unless @images
+        entries = metadata[:images]
+        raise ArgumentError, 'session image data is missing' unless entries.is_a?(Array) && !entries.empty?
+        @images.restore(entries)
+      end
       expected = metadata[:kv_bytes]
       committed = metadata[:kv_size]
       raise ArgumentError, 'invalid session manifest' unless committed.is_a?(Integer) && !committed.negative?
