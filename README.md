@@ -111,6 +111,18 @@ size (a 15k-token conversation restores in ~0.2 s). See
 [docs/disk-kv-cache.md](docs/disk-kv-cache.md) for the state layout, file format,
 compatibility rules, measurements and limits.
 
+**vram-mux.** This fork is mirrored on GitHub, so anyone can use the
+modifications. The slot protocol is what [vram-mux](https://github.com/frodosik/vram-mux)
+speaks: it arbitrates one card across engines — a request for a non-resident
+route drains the resident one, saves its conversation through `/slots/0`, and
+restores it when the route returns. Measured on this stack (RX 7900 XTX, 24 GB,
+Qwen4-35B-A3B IQ3_XXS + DFlash2): a 15,055-token conversation (250 MB) restores
+in 214 ms, so a swap costs a disk read instead of a re-prefill. The whole stack
+exceeds the card — the 15.5 GB model, the 21.8 GB n-gram table, the drafter and
+the 0.9 GB projector — so the arbiter's residency gates are what let several
+models coexist on one 24 GB card; run Citron behind it rather than loading
+beside a resident model.
+
 ## Frequently Asked Questions
 
 ### Any plan to support other models or video cards?
