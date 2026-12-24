@@ -27,8 +27,11 @@ Verify convention: `ruby test/<file>_test.rb` (suite = `rake test`, needs `rake 
 
 ## 5. Bench N=2 vs N=1
 
-- [ ] 5.1 Document tok/s against `strata-bench parallel2-slot.log` reference
-- [ ] 5.2 VRAM ≤ 25.75 GiB; no regression on single-slot routes
+- [x] 5.1 Document tok/s against `strata-bench parallel2-slot.log` reference — measured
+  concurrency sweep 1..6 streams on the worktree engine, recorded in findings.md
+  (aggregate ~450-490 tok/s, GPU-bound; supersedes the old reference-log comparison)
+- [x] 5.2 VRAM ≤ 25.75 GiB (measured 18.39 GiB flat across all concurrency levels);
+  no regression on single-slot routes (n=1 GPU run + host suite green)
 - Verify: bench run logged; single-slot suite green
 
 ## Status (build turn, 2026-12-24)
@@ -39,12 +42,16 @@ region per slot, per-slot room enforcement, `total_slots: 2`; PromptCache measur
 and logs per-switch save/restore timing (`citron slot switch: ...`); width-8 default
 draft pinned by test. Suite: 65 runs, 0 failures (2 GPU-only skips).
 
-Blocked (needs GPU, infra surface): 2.1/2.2 graph-level batched forward — the Vulkan
-graph is single-stream (one position word, one KV arena per dispatch), so N sequences
-in one pass needs shader-level per-row position/KV-region work; the RX 7900 XTX is
-held by the resident swift-citron route (vram-mux territory), so no bench is possible
-this turn. 3.1 and 5.1/5.2 depend on it. Single-slot routes: unchanged code paths
-(slot pool is bookkeeping above the existing park/resume machinery), suite green.
+GPU verification done (owner restarted the engine from this worktree, :8099):
+`/props` total_slots=2, `/slots` two 131072 regions, switch-timing log fires on real
+traffic, concurrency sweep 1..6 documented in findings.md. Scaling verdict: aggregate
+throughput does not scale with slot count (GPU-bound); 3-4 slots only cut park/restore
+churn for >2 concurrent conversations.
+
+Still blocked (shader-level, not GPU availability): 2.1/2.2 graph-level batched
+forward — the Vulkan graph is single-stream (one position word, one KV arena per
+dispatch), so N sequences in one pass needs shader-level per-row position/KV-region
+work; 3.1 (N×8 candidates in one pass) depends on it.
 
 ## Out of scope (separate items)
 
