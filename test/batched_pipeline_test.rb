@@ -24,7 +24,7 @@ class BatchedPipelineTest < Minitest::Test
 
   def test_build_dispatches_carries_per_sequence_addresses
     geometry = { dim: 256, kvheads: 8, repeats: 1, tiles: 16 }
-    dispatches = Citron::BatchedParams.build_dispatches([[3, [8, 16], false]], rows, geometry)
+    dispatches = Citron::BatchedParams.build_dispatches([[3, [8, 16], false]], [rows], geometry)
 
     assert_equal 1, dispatches.size
     kernel, packed, groups, n_rows, independent = dispatches[0]

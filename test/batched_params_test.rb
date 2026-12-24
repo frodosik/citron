@@ -63,7 +63,7 @@ class BatchedParamsTest < Minitest::Test
     ]
     rows = Citron::BatchedVerify.new(sequences, width: 2).rows
     templates = [[3, [8, 16], false], [7, [128, 1], true]]
-    dispatches = Citron::BatchedParams.build_dispatches(templates, rows, GEO)
+    dispatches = Citron::BatchedParams.build_dispatches(templates, [rows, rows], GEO)
     assert_equal 2, dispatches.size
     # each dispatch carries all rows (seq0+seq1)*width = 4
     assert_equal 4, dispatches[0][3]
@@ -76,7 +76,7 @@ class BatchedParamsTest < Minitest::Test
 
   def test_build_dispatches_rejects_malformed_row
     rows = [{ q: 1 }] # missing operand words
-    assert_raises(ArgumentError) { Citron::BatchedParams.build_dispatches([[3, [8, 16], false]], rows, GEO) }
+    assert_raises(ArgumentError) { Citron::BatchedParams.build_dispatches([[3, [8, 16], false]], [rows], GEO) }
   end
 
   def test_pack_prompt_row_replaces_lane_stride_with_row_addresses

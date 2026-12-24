@@ -38,16 +38,19 @@ module Citron
     end
 
     # Build the combined batched dispatch list (Phase 2.1 surgery core).
-    # templates: Array<[kernel, groups, independent]> shared across sequences.
-    # rows: BatchedVerify per-row hash table (sequence-major).
+    # templates: Array<[kernel, groups, independent]> — one per dispatch.
+    # rows_per_template: Array indexed by template; each entry is THAT dispatch's
+    #   per-row table (per-(sequence, candidate) addressing). Each dispatch carries
+    #   its own rows, so per-layer/per-dispatch KV bases are preserved — a single
+    #   shared row table cannot express per-layer KV (findings, task 2.1 gap).
     # geometry: shared geometry words (dim, kvheads, repeats, tiles).
     # Returns one dispatch per template: [kernel, packed_params, groups, n_rows,
-    # independent], where packed_params concatenates every row's 'L16' buffer.
-    def self.build_dispatches(templates, rows, geometry)
-      rows.each { |row| validate_row!(row) }
-      packed = pack_rows(rows, geometry)
-      templates.map do |kernel, groups, independent|
-        [kernel, packed, groups, rows.size, independent]
+    # independent], where packed_params concatenates that template's rows.
+    def self.build_dispatches(templates, rows_per_template, geometry)
+      templates.each_with_index.map do |(kernel, groups, independent), i|
+        rows = rows_per_template.fetch(i)
+        rows.each { |row| validate_row!(row) }
+        [kernel, pack_rows(rows, geometry), groups, rows.size, independent]
       end
     end
 
