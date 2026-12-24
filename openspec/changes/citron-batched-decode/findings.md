@@ -150,3 +150,21 @@ must be per-(layer, sequence), not per-sequence. `BatchedVerify`'s current model
 (one `kv_base` per `Sequence`) does not capture the layer dimension — a batched row table
 needs a layer axis (rows = layers × sequences × width) or per-layer row tables. Resolve
 this before wiring `batched_verify`; do not land a hollow single-kv_base batched verify.
+
+### Per-template dispatch API + per-sequence cursor requirement (2026-12-24)
+
+`BatchedParams.build_dispatches(templates, rows_per_template, geometry)` now takes one
+row table **per template** (commit `7ca66c6`). Since `@verify[width][2]` is the all-layer
+dispatch list, template index = layer, so each layer's rows carry that layer's KV bases —
+the per-layer dimension from the gap above is resolved at the dispatch-build level.
+`Graph#reserve_batched_kv_region` (commit `fe5aa62`) allocates one KV region per sequence
+for the batched path.
+
+Remaining gap (task 2.3): the verifier is single-context — `verify`/`commit`
+(`qwen4_verifier.rb:380,389`) keep one `@pending`/`@position`/`@rope`/`@embedding`. The
+spec requires "each sequence commits its own accepted prefix" over per-slot KV regions,
+so a batched round needs per-sequence cursors (position, KV length word, recurrent state)
+and a `batched_commit(i, count)` that advances sequence i only. `BatchedDecode#round`
+already calls `@verifier.commit(i, 1+accepted)` (`batched_decode.rb:46`). Next code step:
+a per-sequence cursor manager + `batched_verify`/`batched_commit` wiring on the verifier,
+then GPU bench. Do not land a batched verify that shares one cursor across sequences.
