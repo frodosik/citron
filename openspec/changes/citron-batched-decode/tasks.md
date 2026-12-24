@@ -5,10 +5,12 @@ Verify convention: `ruby test/<file>_test.rb` (host suite) + GPU single-stream p
 
 ## Phase 1 — measurement gate (no surgery yet)
 
-- [ ] 1.1 Instrument a real DFlash2 round: elapsed buckets (inject_and_draft /
+- [x] 1.1 Instrument a real DFlash2 round: elapsed buckets (inject_and_draft /
   verify / commit) + `Graph#gpu_ticks` dispatch utilization at width 8, N=1 and N=2
-- [ ] 1.2 Verdict: is aggregate bound by rows-per-dispatch utilization? Record in
-  findings.md; if no — stop, finding goes back to PO
+- [x] 1.2 Verdict: hypothesis HOLDS (verify=83%, small 7.5ms dispatches, GPU headroom)
+  — recorded in findings.md; proceed to Phase 2
+- [ ] 2.0 Row-count scaling of ONE verify dispatch (width 8 vs 16 vs 24 GPU ms):
+  sublinear → batching amortizes; linear → stop, finding back to PO
 - Verify: measurement log committed; no code behaviour change
 
 ## Phase 2 — batched verify over N sequences

@@ -51,6 +51,41 @@ matmul-bound ceiling. Phase 1 measures the round-time breakdown and dispatch uti
 to confirm or kill this before touching shaders. If utilization is already high, the
 change is not worth its regression risk and the finding goes back to the PO.
 
+## Phase 1 results (2026-12-24, worktree engine PID 2509662, RX 7900 XTX)
+
+Self-restart worked unattended: delayed background kill-by-port-owner + worktree engine
+with `CITRON_ROUND_TIMING=1`; session continuity via Hermes-side history + disk KV cache.
+
+Round buckets (`citron round timing`, n_predict=192 harness, N=1..6):
+
+| N | wall | agg tok/s | sum_per_stream | draft | verify | commit |
+|---|------|-----------|----------------|-------|--------|--------|
+| 1 | 0.47s | 407 | 614 | 17% | 83% | 0% |
+| 2 | 1.85s | 207 | 1235 | 17% | 83% | 0% |
+| 3 | 1.95s | 296 | 1863 | 17% | 83% | 0% |
+| 4 | 2.95s | 261 | 2488 | 17% | 83% | 0% |
+| 6 | 3.45s | 334 | 3780 | 17% | 83% | 0% |
+
+Per-round: verify ≈ 7.5-7.7 ms (width-8 rows), draft ≈ 1.5 ms, commit ≈ 0. Accept rate
+0.35 constant. VRAM flat 18.4 GiB. Second harness (different prompt, tokens=tps×wall):
+N=1..4 agg 294/481/598/900 — same per-round verify, confirms invariance.
+
+Harness reconciliation: per-stream rate constant ~610-640 tok/s at every N; wall-clock
+aggregate is depressed by prefill + serialization gaps (window grows ~linearly with N);
+sum_per_stream scales linearly (614→3780). The earlier "flat aggregate" reading was the
+wall-clock number under the same serialization.
+
+### Verdict (task 1.2): hypothesis HOLDS — proceed to Phase 2
+
+1. verify = 83% of decode time → the lever is batched verify, not drafting.
+2. Per-round verify is a small 7.5 ms width-8 dispatch; sum_per_stream scaling linearly
+   with N shows the GPU is NOT saturated at N=1 → headroom exists.
+3. commit ≈ 0 → no commit-side bottleneck.
+
+Remaining confirmation before shader surgery (first Phase-2 experiment, task 2.0):
+row-count scaling of ONE verify dispatch (width 8 vs 16 vs 24 GPU ms). If width-16 ≈ 7.5 ms
+(sublinear) batching amortizes; if ≈ 15 ms (linear), stop and report back to the PO.
+
 ## Risk register
 
 - Shader edits to `attention_tile.comp` affect every attention dispatch (single-stream
