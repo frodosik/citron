@@ -78,4 +78,28 @@ class BatchedParamsTest < Minitest::Test
     rows = [{ q: 1 }] # missing operand words
     assert_raises(ArgumentError) { Citron::BatchedParams.build_dispatches([[3, [8, 16], false]], rows, GEO) }
   end
+
+  def test_pack_prompt_row_replaces_lane_stride_with_row_addresses
+    # attention dispatch operand order: q,k,v,partial,pos,dim,kvheads,repeat,tiles,selection
+    args = [100, 0, 300, 0, 10, 256, 8, 1, 16, 200, 300]
+    # row for sequence 0, row 0: kv_base 0, pos len 10, partial 200, selection 300
+    row = { q: 100, k: 0, v: 300, partial: 200, pos: 10, selection: 300, dim: 256, kvheads: 8, repeat_heads: 1, tiles: 16 }
+    packed = Citron::BatchedParams.pack_prompt_row(args, [0, 1, 2, 4, 9, 10], row).unpack('L*')
+    # k (operand 1) replaced with row's kv_base 0; pos (4) -> 10; partial (9) -> 200
+    assert_equal 0, packed[1]    # k = row kv_base (was 0 in args, stays 0)
+    assert_equal 10, packed[4]   # pos = row len
+    assert_equal 200, packed[9]  # partial = row partial_base
+    assert_equal 300, packed[10] # selection = row selection
+  end
+
+  def test_pack_prompt_row_uses_sequence_one_bases
+    args = [100, 0, 300, 0, 10, 256, 8, 1, 16, 200, 300]
+    # row for sequence 1: kv_base 500, len 11, partial 700, selection 800
+    row = { q: 600, k: 500, v: 900, partial: 700, pos: 11, selection: 800, dim: 256, kvheads: 8, repeat_heads: 1, tiles: 16 }
+    packed = Citron::BatchedParams.pack_prompt_row(args, [0, 1, 2, 4, 9, 10], row).unpack('L*')
+    assert_equal 500, packed[1]  # k = sequence-1 kv_base
+    assert_equal 11, packed[4]   # pos = sequence-1 len
+    assert_equal 700, packed[9]  # partial = sequence-1 partial_base
+    assert_equal 800, packed[10] # selection = sequence-1 selection
+  end
 end

@@ -50,5 +50,27 @@ module Citron
         [kernel, packed, groups, rows.size, independent]
       end
     end
+
+    # Map a prompt-op operand word index to the BatchedVerify row key. The
+    # attention dispatch orders operands q,k,v,partial,pos,dim,kvheads,
+    # repeat_heads,tiles,selection; operand fields are indices into args.
+    FIELD_KEYS = { 0 => :q, 1 => :k, 2 => :v, 9 => :partial, 4 => :pos,
+                   5 => :dim, 6 => :kvheads, 7 => :repeat_heads, 8 => :tiles,
+                   10 => :selection }.freeze
+
+    # Pack one prompt row's 'L16' buffer, replacing the linear lane*stride step
+    # with the row's own per-sequence addresses (Phase 2.1 surgery: prompt_op
+    # `params[i] += lane * stride` becomes `params[i] = row[key]`). fields are
+    # the operand word indices this kernel reads; geometry fills the rest.
+    def self.pack_prompt_row(args, fields, row, geometry = {})
+      params = args.dup
+      fields.each do |i|
+        key = FIELD_KEYS[i]
+        params[i] = row.fetch(key) if key
+      end
+      geometry.each { |key, value| params[FIELD_KEYS.invert[key]] = value if FIELD_KEYS.invert.key?(key) }
+      params = params + [0] * (16 - params.size) if params.size < 16
+      params.pack('L16')
+    end
   end
 end
