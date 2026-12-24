@@ -138,3 +138,15 @@ pass through the current graph until per-row position/KV-base consumption is add
 (findings §"What is missing" items 1-5). The remaining work is: a `verify_batched(blocks)`
 entry point + graph-side per-row position/base consumption + GPU bench N=2 vs N=1 + PR.
 None of that is landed; do not report batched decode as working.
+
+### Design gap found while starting task 2.1 (2026-12-24)
+
+`@verify[width][2]` is `@prompt_dispatches` — the dispatch list for **all layers** at
+that width. `BatchedVerify` builds ONE row table where each row is (sequence, candidate)
+with a **single** `kv_base` per sequence. But attention is **per-layer**: each layer
+reserves its own KV region (`Graph#write_attention_cache`, graph.rb:390-394, one
+`reserve(@capacity*blocks*9)` + `@kv_layout` entry per layer). So the per-row `k` operand
+must be per-(layer, sequence), not per-sequence. `BatchedVerify`'s current model
+(one `kv_base` per `Sequence`) does not capture the layer dimension — a batched row table
+needs a layer axis (rows = layers × sequences × width) or per-layer row tables. Resolve
+this before wiring `batched_verify`; do not land a hollow single-kv_base batched verify.
