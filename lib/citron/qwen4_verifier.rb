@@ -1,4 +1,8 @@
 require_relative 'qwen4_prompt_graph'
+require_relative 'batched_verify'
+require_relative 'batched_params'
+require_relative 'batched_layers'
+require_relative 'batched_cursors'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
@@ -421,6 +425,37 @@ module Citron
       graph,ctx,arena = @active.last
       Compute.check(Compute.run_chain([ctx],1,Qwen4VerifierGraph::SAVE))
       arena[graph.raw_logits*4,graph.vocab_size*4]
+    end
+
+    # Batched verification over N blocks (tasks 2.1/2.2). blocks[i] is sequence
+    # i's [anchor]+candidates. Allocates per-(layer,sequence) KV regions, builds
+    # per-layer row tables (BatchedLayers) and dispatches (BatchedParams), records
+    # them through the batched record path and runs the verify mode. GPU execution
+    # validation and the exact query/output readback layout are a separate increment.
+    def batched_verify(blocks, width:)
+      raise 'pending verification' if @pending
+      raise 'batched width exceeds storage' unless blocks.size * width <= @batch
+      graph, ctx, arena = @active.last
+      mode = WIDTH_MODES.fetch(width)
+      kvheads = meta('attention.head_count_kv')
+      dim = meta('attention.key_length')
+      per_layer_blocks = kvheads * dim / 32
+      # One KV region per (layer, sequence): attention is per-layer and sequences
+      # are independent, so the layer dimension needs its own base per sequence.
+      kv_bases = Array.new(graph.kv_layout.size) { Array.new(blocks.size) { graph.reserve_batched_kv_region(per_layer_blocks) } }
+      cursors = @batched_cursors ||= BatchedCursors.new(graph.batch_len_words)
+      sequences = blocks.each_index.map do |i|
+        BatchedVerify::Sequence.new(kv_base: kv_bases[0][i], kv_stride: 0,
+          len_word: cursors.len_words[i], q_base: graph.input, q_stride: 0,
+          partial_base: graph.output, selection: 0)
+      end
+      rows_per_template = BatchedLayers.rows_per_template(kv_bases, sequences, width: width)
+      templates = @verify.fetch(width)[2].map { |d| [d[0], d[2], d[4]] }
+      geometry = {dim: dim, kvheads: kvheads, repeats: 1, tiles: 1}
+      dispatches = BatchedParams.build_dispatches(templates, rows_per_template, geometry)
+      graph.record_batched_prompt_rows(ctx, blocks.first.size, cursors.lengths, dispatches)
+      run(mode, 0)
+      blocks.each_index.map { |i| arena[graph.output * 4, width * @output_size * 8] }
     end
 
     private
