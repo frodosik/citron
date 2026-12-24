@@ -114,3 +114,27 @@ them is Phase 2 work anyway). Verdict stands: GO.
   position-indexed layout so saves/restores stay compatible.
 - `@pending` single-verification assumption: batched rounds must not interleave with
   prefill/step of the same sequence.
+
+## Phase 2.1 progress (2026-12-24) — building blocks landed, integration gap
+
+Host-tested modules landed on `2-citron-batched-decode` (all committed, suite green
+90 runs / 638 assertions / 0 failures):
+
+- `BatchedVerify` (`lib/citron/batched_verify.rb`) — per-row addressing hash table
+  `{q,k,v,partial,pos,selection}` for N sequences.
+- `BatchedDecode` (`lib/citron/batched_decode.rb`) — N-sequence round orchestration with
+  caller-supplied `&accept`; expects a verifier `verify_batched(blocks)` that does not
+  exist yet (`batched_decode.rb:46` calls `@verifier.commit(i, …)` after it).
+- `BatchedParams` (`lib/citron/batched_params.rb`) — `build_dispatches(templates, rows,
+  geometry)` → `[kernel, packed, groups, n_rows, independent]`; `pack_prompt_row` replaces
+  the linear `lane*stride` step with per-row addresses.
+- `batched_prompt_op` (`lib/citron/graph_prefill.rb:201`) — per-row param recording.
+
+**Grounded integration gap (read from code, not inferred):** `Qwen4VerifierGraph#forward`
+(`qwen4_verifier.rb:429-464`) is single-stream — one `@position` word, one position buffer
+per active graph, and `run(mode,…)` consumes the prebuilt single-sequence `@verify[width]`
+schedule. `verify(ids)` (`:376`) assumes one `@pending`. So N independent sequences cannot
+pass through the current graph until per-row position/KV-base consumption is added
+(findings §"What is missing" items 1-5). The remaining work is: a `verify_batched(blocks)`
+entry point + graph-side per-row position/base consumption + GPU bench N=2 vs N=1 + PR.
+None of that is landed; do not report batched decode as working.
