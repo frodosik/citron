@@ -19,7 +19,7 @@ module Citron
 
     # proposer: ->(seq) { Array<token> }  (width-1 candidates)
     # verifier: responds to #batched_verify(blocks) -> Array<Array<row>> and
-    #           #commit(seq_index, count).
+    #           #batched_commit(seq_index, count).
     def initialize(verifier, proposer:, width:)
       @verifier = verifier
       @proposer = proposer
@@ -43,7 +43,7 @@ module Citron
         s.rows = rows
         s.accepted = accept_count(s.proposals, rows, &accept)
         s.next_id = correction(s.proposals, rows, s.accepted)
-        @verifier.commit(i, 1 + s.accepted)
+        @verifier.batched_commit(i, 1 + s.accepted)
         s.position += 1 + s.accepted
         s.anchor = s.next_id
       end

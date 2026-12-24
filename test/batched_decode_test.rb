@@ -16,7 +16,7 @@ class BatchedDecodeTest < Minitest::Test
       @last_blocks = blocks
       blocks.map { |block| @rows_per_block ? @rows_per_block.call(block) : block.dup }
     end
-    def commit(i, count) = @commits << [i, count]
+    def batched_commit(i, count) = @commits << [i, count]
   end
 
   Seq = Citron::BatchedDecode::Sequence
