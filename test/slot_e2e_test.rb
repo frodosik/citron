@@ -47,7 +47,7 @@ class SlotE2ETest < Minitest::Test
       yield n, ids.size
     end
 
-    def transfer_kv(n, data = nil)
+    def transfer_kv(n, data = nil, stored_tokens = nil)
       @kv = data ? data.flat_map { |chunk| chunk.scan(/../) } : Array.new(n) { 'kv' }
     end
 
@@ -64,8 +64,8 @@ class SlotE2ETest < Minitest::Test
     @server.instance_variable_set(:@fingerprint, 'model-fp')
   end
 
-  def with_cache
-    cache = Citron::PromptCache.new(nil, nil, 128, sessions: 1, ram_mib: 64)
+  def with_cache(sessions: 1)
+    cache = Citron::PromptCache.new(nil, nil, 128, sessions: sessions, ram_mib: 64)
     open = ->(*, **, &ready) { ready.call(Target.new) }
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
@@ -79,6 +79,37 @@ class SlotE2ETest < Minitest::Test
                       { 'action' => action })
     @server.handle(req, res)
     [res.status, res.body]
+  end
+
+  # Two conversations on one cache get independent session state: each keeps
+  # its own tokens and KV, switching logs the per-slot save/restore timing,
+  # and returning to a conversation restores its own KV, not the other's.
+  def test_slots_keep_independent_cursors_and_log_switch_timing
+    with_cache(sessions: 2) do |cache|
+      sampling = Citron::Sampling.new
+      cache.generate([1, 2, 3], 0, sampling: sampling, seed: 1, reuse: true, key: 'a')
+      assert_equal 2, cache.live_tokens
+      _, log = capture_io do
+        cache.generate([4, 5], 0, sampling: sampling, seed: 1, reuse: true, key: 'b')
+      end
+      assert_match(/citron slot switch: key="b" save=\d+\.\d+ms restore=\d+\.\d+ms tokens=2/, log)
+      assert_equal 1, cache.live_tokens
+      cache.generate([1, 2, 3], 0, sampling: sampling, seed: 1, reuse: true, key: 'a')
+      assert_equal 2, cache.cached_tokens, 'conversation a must restore its own KV'
+      assert_equal 'a', cache.last_switch[:key]
+      assert_operator cache.last_switch[:restore_ms], :>=, 0.0
+    end
+  end
+
+  # The /slots endpoint reports one capped region per slot: N x 64 = the
+  # 128-token budget of this test server (N x 131072 = 262144 in production).
+  def test_slots_endpoint_reports_one_capped_region_per_slot
+    res = Response.new(200)
+    @server.handle(Request.new('/slots', 'GET', '', {}), res)
+    body = JSON.parse(res.body)
+    assert_equal 2, body.size
+    assert_equal [0, 1], body.map { |slot| slot['id'] }
+    assert_equal [64, 64], body.map { |slot| slot['n_ctx'] }
   end
 
   # Save through /slots/0 on one model, then restore through /slots/0 on a

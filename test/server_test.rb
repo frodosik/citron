@@ -27,10 +27,10 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@cache, @cache)
   end
 
-  def request(data, path = '/v1/chat/completions', pieces: [], query: {})
+  def request(data, path = '/v1/chat/completions', pieces: [], query: {}, ids: [11, 12])
     res = Response.new(200)
     req = Request.new(path, 'POST', JSON.generate(data), query)
-    Citron::Vocab.stub(:tokens,[11,12]) do
+    Citron::Vocab.stub(:tokens, ids) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
         generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
           yield sampling, seed, limit if block_given?
@@ -225,5 +225,31 @@ class ServerTest < Minitest::Test
     assert_equal 4, seeds.uniq.size
     request({messages: [{role: 'user', content: 'Hi'}], seed: 7}, pieces: ['x']) { |_, s, _| seeds << s }
     assert_equal 7, seeds.last
+  end
+
+  # N=2 slots: a conversation sticks to its slot by key, a new conversation
+  # takes the other slot, and each slot is capped at its share of the budget.
+  def test_conversations_stick_to_their_slots
+    pool = @server.send(:slots)
+    assert_equal 2, pool.slots.size
+    assert_equal 64, pool.slots.first.capacity
+    assigned = %w[a b a].map do |key|
+      request({prompt: 'Hi', prompt_cache_key: key}, '/v1/completions', pieces: ['x'])
+      pool.active.id
+    end
+    assert_equal [0, 1, 0], assigned
+  end
+
+  def test_slot_records_the_conversation_cursor_after_a_turn
+    @cache.define_singleton_method(:live_tokens) { 5 }
+    request({prompt: 'Hi', prompt_cache_key: 'a'}, '/v1/completions', pieces: ['x'])
+    assert_equal 5, @server.send(:slots).slots[0].position
+  end
+
+  # A prompt larger than one slot's capped region is rejected before decode.
+  def test_prompt_larger_than_a_slot_is_rejected
+    status, body = request({prompt: 'Hi'}, '/v1/completions', pieces: [], ids: Array.new(65) { |i| i })
+    assert_equal 400, status
+    assert_match(/slot context size of 64/, JSON.parse(body).dig('error', 'message'))
   end
 end

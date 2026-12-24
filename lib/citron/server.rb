@@ -6,6 +6,7 @@ require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
+require_relative 'slots'
 
 module Citron
   class Server
@@ -125,6 +126,7 @@ module Citron
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
                                storage:cache_storage,images:@images)
       @slot = Mutex.new
+      @slots = SlotPool.new(@capacity)
       @created = Time.now.to_i
       @last_tokens = 0
       @fingerprint = Digest::SHA256.hexdigest([@name, @model.path, @capacity, @draft.to_s].join("\0"))[0, 12]
@@ -157,7 +159,7 @@ module Citron
                when '/health' then {status: 'ok'}
                when '/props' then properties
                when '/tools' then []
-               when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
+               when '/slots' then slots.entries.map { |e| e.merge(is_processing: e[:is_processing] && @slot.locked?) }
                when '/slots/0'
                  return error(res, 405, 'Use POST') unless method == 'POST'
                  return slot_action(req, res)
@@ -191,6 +193,11 @@ module Citron
     end
 
     private
+
+    # Allocated servers (tests) may not run initialize; build the pool lazily.
+    def slots
+      @slots ||= SlotPool.new(@capacity)
+    end
 
     def status
       {status: 'ok', started: @created, model: @name, loaded: @cache.loaded?, live_tokens: @last_tokens,
@@ -263,7 +270,7 @@ module Citron
     end
 
     def properties
-      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
+      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: SlotPool::COUNT,
        loaded: @cache.loaded?, fingerprint: @fingerprint,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
@@ -312,8 +319,11 @@ module Citron
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
       ids = with_images(ids, conversation.images) if chat
-      room = @capacity - ids.length
-      raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
+      cache_key = data.fetch('prompt_cache_key',conversation_id)
+      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
+      slot = slots.acquire(cache_key)
+      room = slot.capacity - ids.length
+      raise ArgumentError, "prompt has #{ids.length} tokens with a slot context size of #{slot.capacity}" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
@@ -330,8 +340,6 @@ module Citron
 
       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
-      cache_key = data.fetch('prompt_cache_key',conversation_id)
-      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       timings = Timings.new
@@ -340,6 +348,7 @@ module Citron
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
           stats = timings.to_h
           @last_tokens = stats[:cache_n] + stats[:prompt_n] + stats[:predicted_n]
+          slot.position = @cache.live_tokens if @cache.respond_to?(:live_tokens)
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])

@@ -70,7 +70,7 @@ module Citron
     KV_RESET = 1
     KV_RECORD_HEADER = 25
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
-    attr_reader :cached_tokens
+    attr_reader :cached_tokens, :last_switch
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil)
@@ -383,10 +383,17 @@ module Citron
         end
       end
       if best
+        @save_elapsed = 0.0
+        started = clock
         @parked.delete_if { |entry| entry.equal?(best) }
         resume(best,position)
+        total = clock - started
+        log_switch(key,@save_elapsed * 1000,(total - @save_elapsed) * 1000,position)
       elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
-        park
+        @save_elapsed = 0.0
+        started = clock
+        park_timed
+        log_switch(key,@save_elapsed * 1000,0.0,live.size)
       end
       if !best && key != @key
         # Different explicit identities have independent rollback histories.
@@ -396,7 +403,7 @@ module Citron
     end
 
     def resume(entry,position)
-      park unless entry.key && entry.key == @key
+      park_timed unless entry.key && entry.key == @key
       @target.transfer_kv(position,entry.kv,entry.tokens.size)
       @target.tokens.replace(entry.tokens.first(position))
       state = position == entry.tokens.size ? [entry.target,entry.draft] : entry.checkpoints.fetch(position)
@@ -422,6 +429,24 @@ module Citron
 
     def trim_parked(count, reserved_bytes)
       discard(@parked.shift) while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+    end
+
+    def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    # Park with the elapsed time accumulated into @save_elapsed, so
+    # select_session can attribute the save half of a slot switch, including
+    # the park that resume performs internally.
+    def park_timed(*args)
+      started = clock
+      park(*args)
+    ensure
+      @save_elapsed = (@save_elapsed || 0.0) + (clock - started)
+    end
+
+    def log_switch(key, save_ms, restore_ms, tokens)
+      @last_switch = {key: key, save_ms: save_ms, restore_ms: restore_ms, tokens: tokens}
+      warn format('citron slot switch: key=%s save=%.3fms restore=%.3fms tokens=%d',
+                  key.inspect, save_ms, restore_ms, tokens)
     end
 
     def park(max_entries = @session_limit-1)

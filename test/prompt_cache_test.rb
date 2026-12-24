@@ -31,6 +31,11 @@ class PromptCacheTest < Minitest::Test
         data.concat(@rows.first(n))
       end
     end
+    def step(id)
+      @tokens.push(id)
+      [id, 1.0].pack('L<e')
+    end
+    def draft_buffers = nil
   end
 
   def setup
@@ -132,6 +137,37 @@ class PromptCacheTest < Minitest::Test
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
+  end
+
+  # Minimal drafter stand-in: generate drives flush_injection/inject/rewind/
+  # snapshot/state_bytes on it during a speculative round.
+  class FakeDrafter
+    def flush_injection; end
+    def inject(*, **); end
+    def rewind(*); end
+    def snapshot = 0
+    def state_bytes = 0
+  end
+
+  # DFlash2 width 8 is the default speculative width: every round proposes
+  # eight candidates per sequence (issue #1, task 3). The drafter graph is a
+  # stand-in, so only the width reaching DFlash2.decode is asserted.
+  def test_dflash2_width_eight_is_the_default_draft
+    with_cache do |cache|
+      cache.instance_variable_set(:@draft, :fake)
+      draft_graph = Object.new
+      def draft_graph.taps = []
+      def draft_graph.run(buffers:, lifetime:, &block)
+        block.call(FakeDrafter.new)
+      end
+      width = nil
+      Citron::DraftGraph.stub(:new, ->(*, **) { draft_graph }) do
+        Citron::DFlash2.stub(:decode, ->(*args) { width = args[6] }) do
+          cache.generate([1, 2, 3], 1, sampling: @sampling, seed: 1, reuse: true)
+        end
+      end
+      assert_equal 8, width
+    end
   end
 
   def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request
