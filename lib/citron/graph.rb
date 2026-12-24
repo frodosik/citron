@@ -394,6 +394,18 @@ module Citron
       cache
     end
 
+    # Task 2.1 groundwork: one KV region per batched sequence. A batched round
+    # verifies N independent sequences in one dispatch set; each sequence's rows
+    # address its own region (BatchedVerify k/v bases), so the single
+    # write_attention_cache region is not shared. Allocated lazily per batched
+    # round; additive — the single-stream path above is unchanged. Returns the
+    # region base for the sequence.
+    def reserve_batched_kv_region(blocks)
+      base = reserve(@capacity * blocks * 9)
+      @kv_layout << [base, blocks*9, 1]
+      base
+    end
+
     def attention(x)
       dim, heads, kvheads = %w[key_length head_count head_count_kv].map { |k| meta("attention.#{k}") }
       raise 'unsupported attention head width' unless dim <= 256 && dim % 32 == 0
