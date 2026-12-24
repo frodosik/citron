@@ -195,6 +195,18 @@ module Citron
 
     def temporary_operands(_kernel, args) = args
 
+    # Batched prompt-op recording (Phase 2.1 surgery): pack one row's params with
+    # per-sequence addresses from the BatchedVerify row instead of the linear
+    # lane*stride step. rows are sequence-major; one dispatch per row.
+    def batched_prompt_op(kernel, groups, args, rows, fields, geometry = {})
+      rows.each_with_index.map do |row, index|
+        params = Citron::BatchedParams.pack_prompt_row(args, fields, row, geometry)
+        [@prompt_base + (@prompt_params.bytesize / 4), params, groups]
+      end.tap do |entries|
+        entries.each { |_, params, _| @prompt_params << params }
+      end
+    end
+
     # Sequences that run in place of the generic ops, besides the prompt
     # schedules (such as a fused decode sequence), as [label, ops].
     def extra_placement_schedules = []
