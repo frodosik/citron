@@ -239,6 +239,22 @@ module Citron
       dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
     end
 
+    # Batched record path (task 2.2): feed per-row position words instead of the
+    # single @position slot so N sequences carry independent positions in one
+    # dispatch set. position_words is a packed 'L*' buffer (one word per row);
+    # dispatches are BatchedParams.build_dispatches output ([kernel, params,
+    # groups, n_rows, independent]). Additive: record_prompt_rows above is the
+    # unchanged single-stream path.
+    def record_batched_prompt_rows(ctx, previous, position_words, dispatches)
+      rows = position_words.bytesize / 4
+      Compute.link(ctx, previous.first, @input*4, previous.last*4, rows*input_width*4) if previous
+      inputs = [[@batch_position*4, rows*4]] + extra_inputs.map { |addr,words| [addr*4, rows*words*4] }
+      inputs.unshift([@input*4, rows*input_width*4]) unless previous
+      Compute.inputs(ctx, inputs)
+      record_input_transform(ctx, rows)
+      dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
+    end
+
     # An independent dispatch has no barrier of its own: the next dispatch
     # does not read its output, and that dispatch's barrier covers both.
     def record_grid(ctx, kernel, params, groups, batch, independent = false)

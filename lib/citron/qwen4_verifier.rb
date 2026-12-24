@@ -163,6 +163,10 @@ module Citron
       @batch = max_batch
       @prompt_base,@prompt_params,@prompt_dispatches = main
       build_tail_schedules { super }
+      # Task 2.2: per-row position buffer for batched rounds (one position word
+      # per row). Allocated last so it does not shift any existing single-stream
+      # allocation; consumed by Graph#record_batched_prompt_rows.
+      @batch_position = alloc(@batch)
     end
 
     def upload_extra_parameters(arena)
