@@ -55,4 +55,27 @@ class BatchedParamsTest < Minitest::Test
     assert_equal 0, packed[1]    # row 0 (seq0) k
     assert_equal 500, packed[33] # row 2 (seq1) k = word 32+1
   end
+
+  def test_build_dispatches_one_per_template_with_all_rows
+    sequences = [
+      Seq.new(kv_base: 0, kv_stride: 2, len_word: 10, q_base: 100, q_stride: 4, partial_base: 200, selection: 300),
+      Seq.new(kv_base: 500, kv_stride: 2, len_word: 11, q_base: 600, q_stride: 4, partial_base: 700, selection: 800),
+    ]
+    rows = Citron::BatchedVerify.new(sequences, width: 2).rows
+    templates = [[3, [8, 16], false], [7, [128, 1], true]]
+    dispatches = Citron::BatchedParams.build_dispatches(templates, rows, GEO)
+    assert_equal 2, dispatches.size
+    # each dispatch carries all rows (seq0+seq1)*width = 4
+    assert_equal 4, dispatches[0][3]
+    assert_equal 4, dispatches[1][3]
+    assert_equal 3, dispatches[0][0] # kernel preserved
+    assert_equal [8, 16], dispatches[0][2] # groups preserved
+    # packed params hold every row: 4 rows * 16 words
+    assert_equal 64, dispatches[0][1].unpack('L*').size
+  end
+
+  def test_build_dispatches_rejects_malformed_row
+    rows = [{ q: 1 }] # missing operand words
+    assert_raises(ArgumentError) { Citron::BatchedParams.build_dispatches([[3, [8, 16], false]], rows, GEO) }
+  end
 end

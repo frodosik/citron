@@ -36,5 +36,19 @@ module Citron
       raise ArgumentError, "row missing operand words: #{missing.join(',')}" unless missing.empty?
       row
     end
+
+    # Build the combined batched dispatch list (Phase 2.1 surgery core).
+    # templates: Array<[kernel, groups, independent]> shared across sequences.
+    # rows: BatchedVerify per-row hash table (sequence-major).
+    # geometry: shared geometry words (dim, kvheads, repeats, tiles).
+    # Returns one dispatch per template: [kernel, packed_params, groups, n_rows,
+    # independent], where packed_params concatenates every row's 'L16' buffer.
+    def self.build_dispatches(templates, rows, geometry)
+      rows.each { |row| validate_row!(row) }
+      packed = pack_rows(rows, geometry)
+      templates.map do |kernel, groups, independent|
+        [kernel, packed, groups, rows.size, independent]
+      end
+    end
   end
 end
