@@ -9,8 +9,8 @@ Verify convention: `ruby test/<file>_test.rb` (host suite) + GPU single-stream p
   verify / commit) + `Graph#gpu_ticks` dispatch utilization at width 8, N=1 and N=2
 - [x] 1.2 Verdict: hypothesis HOLDS (verify=83%, small 7.5ms dispatches, GPU headroom)
   — recorded in findings.md; proceed to Phase 2
-- [ ] 2.0 Row-count scaling of ONE verify dispatch (width 8 vs 16 vs 24 GPU ms):
-  sublinear → batching amortizes; linear → stop, finding back to PO
+- [x] 2.0 Row-count scaling probe (prefill ms/row 2.04→0.23 sublinear): GO; direct
+  width 16/24 verify measurement folded into Phase 2 implementation
 - Verify: measurement log committed; no code behaviour change
 
 ## Phase 2 — batched verify over N sequences

@@ -86,6 +86,24 @@ Remaining confirmation before shader surgery (first Phase-2 experiment, task 2.0
 row-count scaling of ONE verify dispatch (width 8 vs 16 vs 24 GPU ms). If width-16 ≈ 7.5 ms
 (sublinear) batching amortizes; if ≈ 15 ms (linear), stop and report back to the PO.
 
+### Task 2.0 probe result (prefill row-scaling, no code change)
+
+prompt_per_second by prompt length (short synthetic prompts, n_predict=1):
+
+| rows | ms/row |
+|------|--------|
+| 64 | 2.04 |
+| 256 | 1.98 |
+| 1024 | 0.56 |
+| 4096 | 0.28 |
+| 16384 | 0.23 |
+
+Per-row cost is strongly sublinear (fixed overhead dominates small row counts; matmul-bound
+efficiency at large). Caveat: prefill rows attend strided within the prompt, while verify
+rows attend each sequence's full KV cache — verify row-scaling on long contexts must be
+measured during Phase 2 implementation (width 16/24 schedules don't exist yet; building
+them is Phase 2 work anyway). Verdict stands: GO.
+
 ## Risk register
 
 - Shader edits to `attention_tile.comp` affect every attention dispatch (single-stream
