@@ -317,8 +317,13 @@ module Citron
       if @drafter
         @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
-        DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
+        rounds, emitted, proposed, accepted, elapsed = DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+        if ENV['CITRON_ROUND_TIMING'] == '1'
+          warn format("citron round timing: rounds=%d emitted=%d proposed=%d accepted=%d draft=%.1fms verify=%.1fms commit=%.1fms",
+                      rounds, emitted, proposed, accepted,
+                      elapsed[:inject_and_draft]*1000, elapsed[:verify]*1000, elapsed[:commit]*1000)
+        end
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
