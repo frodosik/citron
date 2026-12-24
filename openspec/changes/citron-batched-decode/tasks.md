@@ -24,6 +24,12 @@ Verify convention: `ruby test/<file>_test.rb` (host suite) + GPU single-stream p
 - Verify: `ruby test/prompt_cache_test.rb` + `ruby test/server_test.rb` + new
   batched-verify test; GPU single-stream parity
 
+Phase 2 host-side progress (2026-12-24, all committed, suite green): `BatchedVerify`,
+`BatchedParams` (per-template rows), `BatchedLayers` (per-layer KV bases), `BatchedDecode`
+(`batched_commit`), `BatchedCursors`; graph `record_batched_prompt_rows` + `@batch_position`
++ `reserve_batched_kv_region`. Remaining for 2.1-2.4: verifier `batched_verify`/`batched_commit`
+orchestration (per-seq rope/embedding/recurrent state) + GPU validation.
+
 ## Phase 3 — integration with slots
 
 - [ ] 3.1 Batched rounds consume/advance per-slot cursors (slots.rb)
