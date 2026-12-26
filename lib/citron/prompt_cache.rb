@@ -1,7 +1,60 @@
+require 'tmpdir'
 require_relative 'generation'
 require_relative 'session_codec'
 
 module Citron
+  # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
+  # it is opened: they cost disk space instead of memory, and the space is
+  # freed whenever the process exits. The page cache keeps recent ones warm.
+  class SpillFile
+    def self.open
+      path = File.join(Dir.tmpdir,"citron-#{Process.pid}-#{Random.rand(1<<32).to_s(16)}")
+      io = File.open(path,File::RDWR|File::CREAT|File::EXCL,0600)
+      File.unlink(path)
+      io
+    rescue SystemCallError
+      io&.close
+      raise
+    end
+
+    def initialize(slot_bytes)
+      @io = self.class.open
+      @slot, @free, @refs = slot_bytes, [], []
+    end
+
+    # Save each state range directly, without joining a whole checkpoint in RAM.
+    def store(parts)
+      raise ArgumentError, 'checkpoint larger than its slot' if parts.sum(&:bytesize) > @slot
+      index = @free.last || @refs.size
+      pos = index*@slot
+      parts.each do |data|
+        raise IOError, 'short checkpoint write' unless @io.pwrite(data,pos) == data.bytesize
+        pos += data.bytesize
+      end
+      @free.pop
+      @refs[index] = 1
+      index
+    end
+
+    def load(index,sizes)
+      pos = index*@slot
+      sizes.map do |bytes|
+        data = @io.pread(bytes,pos)
+        raise IOError, 'short checkpoint read' unless data.bytesize == bytes
+        pos += bytes
+        data
+      end
+    end
+
+    # An unkeyed fork may still use a checkpoint held by the parked branch.
+    def retain(index) = @refs[index] += 1
+    def release(index)
+      @refs[index] -= 1
+      @free << index if @refs[index].zero?
+    end
+    def close = @io.close
+  end
+
   # One resident sequence. The token history describes the KV actually written on
   # device, including any accepted draft tokens. Checkpoints only belong to this history.
   class PromptCache
@@ -17,9 +70,14 @@ module Citron
     KV_RESET = 1
     KV_RECORD_HEADER = 25
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
-    attr_reader :cached_tokens
+    attr_reader :cached_tokens, :last_switch
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
+                   storage: :ram, images: nil)
+      raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
+      raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
+      @file_backed = storage == :file
+      @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -30,8 +88,9 @@ module Citron
     end
 
     def close
-      @parked.clear
+      trim_parked(0,0)
       release_graph
+      @spill&.close
     end
 
     def loaded? = !@target.nil?
@@ -51,7 +110,7 @@ module Citron
     private def release_graph
       @lifetime&.close
       @lifetime = @configuration = @target = @drafter = nil
-      @checkpoints = {}
+      self.checkpoints = {}
       @restored = false
     end
 
@@ -70,6 +129,7 @@ module Citron
       raise ArgumentError, 'no live conversation to save' if tokens.empty?
       kv_path = "#{path}.kv"
       kv_bytes = @target.kv_bytes(tokens.size)
+      images = @images&.save_entries(tokens)
       previous = read_manifest(path, fingerprint)
       # Only trust the log up to the committed size; a larger file holds an
       # uncommitted tail from a crashed save, a smaller one is unusable.
@@ -103,7 +163,7 @@ module Citron
           kv.fsync
         end
         metadata = {version: 3, fingerprint: fingerprint, capacity: @capacity, configuration: @configuration,
-                    tokens: tokens, target: @target.snapshot, draft: @drafter&.snapshot,
+                    tokens: tokens, target: @target.snapshot, draft: @drafter&.snapshot, images: images,
                     kv_bytes: kv_bytes, kv_size: File.size(kv_path),
                     generation: previous ? previous[:generation] + 1 : 1}
         File.open(temporary, 'wb') do |file|
@@ -141,6 +201,14 @@ module Citron
       raise ArgumentError, 'session draft configuration mismatch' unless draft.nil? == @drafter.nil?
       tokens = metadata[:tokens]
       raise ArgumentError, 'invalid session tokens' unless tokens.is_a?(Array) && tokens.size <= @capacity
+      # Image tokens resolve against the encoder; a vision session restores its
+      # prepared images before the rope replays positions from the token history.
+      if tokens.any?(&:negative?)
+        raise ArgumentError, 'session contains image tokens' unless @images
+        entries = metadata[:images]
+        raise ArgumentError, 'session image data is missing' unless entries.is_a?(Array) && !entries.empty?
+        @images.restore(entries)
+      end
       expected = metadata[:kv_bytes]
       committed = metadata[:kv_size]
       raise ArgumentError, 'invalid session manifest' unless committed.is_a?(Integer) && !committed.negative?
@@ -151,11 +219,46 @@ module Citron
       @target.tokens.replace(tokens)
       @target.rewind(tokens.size, metadata[:target])
       @drafter&.rewind(draft)
-      @checkpoints = load_checkpoints(path, fingerprint)
+      self.checkpoints = load_checkpoints(path, fingerprint)
       @key = nil
       @cached_tokens = tokens.size
       @restored = true
       [tokens.size, bytes]
+    end
+
+    # Replacing the table returns slots that no checkpoint uses any more.
+    private def checkpoints=(table)
+      if @spill
+        live = table.values.map { |target,_| target.first }
+        @checkpoints.each_value { |target,_| @spill.release(target.first) unless live.include?(target.first) }
+      end
+      @checkpoints = table
+    end
+
+    # Position 0 has no checkpoint: nil states reset the target.
+    private def saved_state(entry)
+      target, draft = entry
+      return [target,draft] unless @file_backed && target
+      slot, sizes, history = target
+      parts = @spill.load(slot,sizes)
+      draft = [draft[0],draft[1],parts.pop(draft.last)] if draft
+      [[parts,history],draft]
+    end
+
+    private def snapshot
+      target, draft = @target.snapshot, @drafter&.snapshot
+      return [target,draft] unless @file_backed
+
+      # The target and drafter share one slot. Keep the embedding history
+      # and draft ring positions with the range lengths in memory.
+      parts = target.first
+      if draft
+        first, next_pos, ranges = draft
+        parts += ranges
+        draft = [first,next_pos,ranges.size]
+      end
+      @spill ||= SpillFile.new(state_bytes)
+      [[@spill.store(parts),parts.map(&:bytesize),target.last],draft]
     end
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
@@ -172,10 +275,10 @@ module Citron
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
-        target_state, draft_state = @checkpoints[position]
+        target_state, draft_state = saved_state(@checkpoints[position])
         @target.rewind(position,target_state)
         @drafter&.rewind(draft_state)
-        @checkpoints.delete_if { |n,_| n > position }
+        self.checkpoints = @checkpoints.reject { |n,_| n > position }
       end
       trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
       @key = key
@@ -191,6 +294,7 @@ module Citron
           @drafter.rewind(nil)
         end
         @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
+          timings&.advance_prompt(n)
           next unless @drafter
           offset = [stop-2048-first,0].max
           retained = [n-2048,0].max
@@ -251,6 +355,7 @@ module Citron
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
                          lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
         @target = target
+        target.images = @images if @images
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end
       @configuration = key
@@ -278,33 +383,70 @@ module Citron
         end
       end
       if best
+        @save_elapsed = 0.0
+        started = clock
         @parked.delete_if { |entry| entry.equal?(best) }
-        park unless key && key == @key
-        @target.transfer_kv(position,best.kv)
-        @target.tokens.replace(best.tokens.first(position))
-        target_state,draft_state = if position == best.tokens.size
-                                     [best.target,best.draft]
-                                   else
-                                     best.checkpoints.fetch(position)
-                                   end
-        @target.rewind(position,target_state)
-        @drafter&.rewind(draft_state)
-        @checkpoints = best.checkpoints.select { |n,_| n <= position }
+        resume(best,position)
+        total = clock - started
+        log_switch(key,@save_elapsed * 1000,(total - @save_elapsed) * 1000,position)
       elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
-        park
+        @save_elapsed = 0.0
+        started = clock
+        park_timed
+        log_switch(key,@save_elapsed * 1000,0.0,live.size)
       end
       if !best && key != @key
         # Different explicit identities have independent rollback histories.
-        @checkpoints = {}
+        self.checkpoints = {}
       end
       position
+    end
+
+    def resume(entry,position)
+      park_timed unless entry.key && entry.key == @key
+      @target.transfer_kv(position,entry.kv,entry.tokens.size)
+      @target.tokens.replace(entry.tokens.first(position))
+      state = position == entry.tokens.size ? [entry.target,entry.draft] : entry.checkpoints.fetch(position)
+      target,draft = saved_state(state)
+      @target.rewind(position,target)
+      @drafter&.rewind(draft)
+      self.checkpoints = {}
+      @checkpoints = entry.checkpoints.select { |n,_| n <= position }
+      @checkpoints.each_value { |t,_| @spill.retain(t.first) } if @file_backed
+    ensure
+      discard(entry)
     end
 
     def state_bytes = @target.state_bytes + (@drafter&.state_bytes || 0)
     def parked_bytes = @parked.sum(&:bytes)
 
+    def discard(entry)
+      return unless @file_backed
+      entry.kv.close
+      @spill.release(entry.target.first)
+      entry.checkpoints.each_value { |target,_| @spill.release(target.first) }
+    end
+
     def trim_parked(count, reserved_bytes)
-      @parked.shift while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+      discard(@parked.shift) while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+    end
+
+    def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    # Park with the elapsed time accumulated into @save_elapsed, so
+    # select_session can attribute the save half of a slot switch, including
+    # the park that resume performs internally.
+    def park_timed(*args)
+      started = clock
+      park(*args)
+    ensure
+      @save_elapsed = (@save_elapsed || 0.0) + (clock - started)
+    end
+
+    def log_switch(key, save_ms, restore_ms, tokens)
+      @last_switch = {key: key, save_ms: save_ms, restore_ms: restore_ms, tokens: tokens}
+      warn format('citron slot switch: key=%s save=%.3fms restore=%.3fms tokens=%d',
+                  key.inspect, save_ms, restore_ms, tokens)
     end
 
     def park(max_entries = @session_limit-1)
@@ -312,23 +454,45 @@ module Citron
       return if tokens.empty? || max_entries.zero?
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
       return if bytes > @budget
-      @parked.delete_if { |entry| entry.key == @key } if @key
+      if @key && (old = @parked.find { |entry| entry.key == @key })
+        @parked.delete(old)
+        discard(old)
+      end
       points = @checkpoints.dup
+      # A prefill-only request already saved the live end of the sequence.
+      tip = points.delete(tokens.size)
       points.shift until points.empty? || bytes + points.size*state_bytes <= @budget
       bytes += points.size*state_bytes
       trim_parked(max_entries-1, bytes)
-      @parked << Parked.new(@key,tokens.dup,@target.transfer_kv(tokens.size),@target.snapshot,
-                            @drafter&.snapshot,points,bytes)
+      kv = @file_backed ? SpillFile.open : []
+      begin
+        @target.transfer_kv(tokens.size,kv)
+        if tip
+          target,draft = tip
+          @spill&.retain(target.first)
+          points[tokens.size] = tip
+        else
+          target,draft = snapshot
+        end
+        points.each_value { |state,_| @spill.retain(state.first) } if @file_backed
+      rescue StandardError
+        kv.close if @file_backed
+        raise
+      end
+      @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes)
     end
 
     def checkpoint(position)
-      @checkpoints.delete_if { |n,_| n % SPACING != 0 }
+      kept = @checkpoints.select { |n,_| n % SPACING == 0 }
       bytes = state_bytes
-      return if bytes > @budget
-      @checkpoints.shift while !@checkpoints.empty? &&
-        (@checkpoints.size >= MAX_CHECKPOINTS || (@checkpoints.size+1)*bytes + parked_bytes > @budget)
+      if bytes > @budget
+        self.checkpoints = kept
+        return
+      end
+      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes > @budget)
+      self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
-      @checkpoints[position] = [@target.snapshot,@drafter&.snapshot]
+      @checkpoints[position] = snapshot
     end
 
     # The session state file doubles as the manifest: it is small, rewritten on
@@ -377,7 +541,7 @@ module Citron
           total += size
         end
       end
-      [Enumerator.new { |out| chunks.each_with_index { |chunk, i| out << (chunk || +''.b) } }, total]
+      [chunks.each_with_index.map { |chunk, _| chunk || +''.b }, total]
     end
 
     # Checkpoint files live beside the session file, one per turn-boundary

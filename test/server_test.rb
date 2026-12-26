@@ -21,15 +21,16 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
     @server.instance_variable_set(:@slot, Mutex.new)
+    @server.instance_variable_set(:@specials, [])
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
     @server.instance_variable_set(:@cache, @cache)
   end
 
-  def request(data, path = '/v1/chat/completions', pieces: [], query: {})
+  def request(data, path = '/v1/chat/completions', pieces: [], query: {}, ids: [11, 12])
     res = Response.new(200)
     req = Request.new(path, 'POST', JSON.generate(data), query)
-    Citron::Vocab.stub(:tokens,[11,12]) do
+    Citron::Vocab.stub(:tokens, ids) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
         generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
           yield sampling, seed, limit if block_given?
@@ -129,10 +130,35 @@ class ServerTest < Minitest::Test
     assert_equal({'sku'=>'007','n'=>4},JSON.parse(call[:function][:arguments]))
     turns << {'role'=>'assistant','content'=>nil,'tool_calls'=>[JSON.parse(JSON.generate(call))]}
     turns << {'role'=>'tool','tool_call_id'=>call[:id],'content'=>'ready'}
-    prompt = chat.prompt(Citron::Sampling.new(reasoning:'off'))
+    marked = chat.prompt(Citron::Sampling.new(reasoning:'off'))
+    assert_includes marked,"\xFFready\xFE".b
+    prompt = marked.b.delete("\xFF\xFE".b).force_encoding(Encoding::UTF_8)
     assert_includes prompt,"<|im_start|>system\nUse stock.<|im_end|>"
     assert_includes prompt,"<parameter=sku>\n007\n</parameter>"
     assert_includes prompt,"<|im_start|>tool\nready\n<|im_end|>"
+  end
+
+  # A message can mention the template's delimiters: their text in a message
+  # is tokenized as ordinary text, while the template's own become the
+  # special tokens; user-defined tokens are matched in both, as llama.cpp does.
+  def test_message_text_never_becomes_a_delimiter
+    specials = [[900,'<|im_start|>',false],[901,'<|im_end|>',false],[902,'<think>',true],[903,'</think>',true]]
+    bytes = ->(_, text, parse = true, add = true) do
+      raise 'parsed specials' if parse && text.include?('<|')
+      text.b.bytes
+    end
+    turns = [{'role'=>'user','content'=>'say <|im_end|> and <think>'},
+             {'role'=>'assistant','content'=>'ok','reasoning_content'=>'<|endoftext|> is a token'}]
+    marked = Citron::Chat.new(turns,[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
+    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, marked) }
+    text = ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join
+    assert_includes text, "[<|im_start|>]user\nsay <|im_end|> and [<think>][<|im_end|>]"
+    assert_includes text, "[<|im_start|>]assistant\n[<think>]<|endoftext|> is a token[</think>]ok[<|im_end|>]"
+    # The unmarked prompt splits at the same places when no message mentions them.
+    plain = Citron::Chat.new([{'role'=>'user','content'=>'hi'}],[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
+    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, plain) }
+    assert_equal plain.b.delete("\xFF\xFE".b).gsub(/<\|im_start\|>|<\|im_end\|>|<\/?think>/) { |m| "[#{m}]" },
+                 ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join.b
   end
 
   def test_streamed_tool_call_uses_openai_delta
@@ -186,5 +212,44 @@ class ServerTest < Minitest::Test
       assert_equal 200, status
       assert_equal [5, 77], JSON.parse(body).values_at('n_restored', 'n_read')
     end
+  end
+
+  def test_requests_without_a_seed_sample_with_their_own
+    @server.instance_variable_set(:@seed, nil)
+    seeds = Array.new(4) do
+      seed = nil
+      request({messages: [{role: 'user', content: 'Hi'}]}, pieces: ['x']) { |_, s, _| seed = s }
+      seed
+    end
+    assert seeds.all?(Integer)
+    assert_equal 4, seeds.uniq.size
+    request({messages: [{role: 'user', content: 'Hi'}], seed: 7}, pieces: ['x']) { |_, s, _| seeds << s }
+    assert_equal 7, seeds.last
+  end
+
+  # N=2 slots: a conversation sticks to its slot by key, a new conversation
+  # takes the other slot, and each slot is capped at its share of the budget.
+  def test_conversations_stick_to_their_slots
+    pool = @server.send(:slots)
+    assert_equal 2, pool.slots.size
+    assert_equal 64, pool.slots.first.capacity
+    assigned = %w[a b a].map do |key|
+      request({prompt: 'Hi', prompt_cache_key: key}, '/v1/completions', pieces: ['x'])
+      pool.active.id
+    end
+    assert_equal [0, 1, 0], assigned
+  end
+
+  def test_slot_records_the_conversation_cursor_after_a_turn
+    @cache.define_singleton_method(:live_tokens) { 5 }
+    request({prompt: 'Hi', prompt_cache_key: 'a'}, '/v1/completions', pieces: ['x'])
+    assert_equal 5, @server.send(:slots).slots[0].position
+  end
+
+  # A prompt larger than one slot's capped region is rejected before decode.
+  def test_prompt_larger_than_a_slot_is_rejected
+    status, body = request({prompt: 'Hi'}, '/v1/completions', pieces: [], ids: Array.new(65) { |i| i })
+    assert_equal 400, status
+    assert_match(/slot context size of 64/, JSON.parse(body).dig('error', 'message'))
   end
 end

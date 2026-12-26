@@ -27,6 +27,7 @@ module Citron
       @quantized = {}
       @weights = @owner&.weights || {}
       @dispatches = []
+      @placement_schedules = []
       @zero = []
       @kv_layout = []
       @checkpoints = {}
@@ -63,11 +64,19 @@ module Citron
       @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
     end
 
-    def transfer_kv(ctx, tokens, data = nil)
-      @kv_layout.map do |offset,stride,ratio|
+    # RAM keeps one string per range. A file packs the ranges consecutively,
+    # so a prefix restore must skip the unused suffix of each saved range.
+    def transfer_kv(ctx, tokens, kv, stored_tokens, pos)
+      file = kv.is_a?(File)
+      @kv_layout.each do |offset,stride,ratio|
         n = (tokens/ratio)*stride*4
-        Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,data&.next)
+        data = file ? kv.fileno : kv[pos]
+        result = Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,
+                                     data,file ? pos : nil,!!stored_tokens)
+        kv << result unless file || stored_tokens
+        pos += file ? ((stored_tokens || tokens)/ratio)*stride*4 : 1
       end
+      pos
     end
 
     # Yield each occupied KV chunk instead of materializing the whole
@@ -79,7 +88,7 @@ module Citron
       @kv_layout.each do |offset,stride,ratio|
         first = from / ratio
         n = (tokens/ratio - first)*stride*4
-        yield Compute.transfer_kv(ctx,(offset + first*stride)*4,@kv_scratch.first*4,@kv_scratch.last*4,n,nil)
+        yield Compute.transfer_kv(ctx,(offset + first*stride)*4,@kv_scratch.first*4,@kv_scratch.last*4,n,nil,nil,false)
       end
     end
 
@@ -144,13 +153,10 @@ module Citron
             ranges << @kv_scratch
           end
           arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? @zero : []))
-          if previous
-            Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4)
-          else
-            Compute.input(ctx, @input * 4, input_width * 4)
-          end
-          Compute.input(ctx, @position * 4, 4)
-          extra_inputs.each { |addr, words| Compute.input(ctx, addr * 4, words * 4) }
+          Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4) if previous
+          inputs = [[@position * 4, 4]] + extra_inputs.map { |addr, words| [addr * 4, words * 4] }
+          inputs.unshift([@input * 4, input_width * 4]) unless previous
+          Compute.inputs(ctx, inputs)
         end
         record_input_transform(ctx,1)
         record_scalar_grids(ctx)
@@ -225,13 +231,10 @@ module Citron
     end
 
     def record_prompt_rows(ctx, previous, width, dispatches)
-      if previous
-        Compute.link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4)
-      else
-        Compute.input(ctx, @input*4, width*input_width*4)
-      end
-      Compute.input(ctx, @position*4, width*4)
-      extra_inputs.each { |addr,words| Compute.input(ctx, addr*4, width*words*4) }
+      Compute.link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4) if previous
+      inputs = [[@position*4, width*4]] + extra_inputs.map { |addr,words| [addr*4, width*words*4] }
+      inputs.unshift([@input*4, width*input_width*4]) unless previous
+      Compute.inputs(ctx, inputs)
       record_input_transform(ctx,width)
       dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
     end
@@ -270,6 +273,9 @@ module Citron
     def extra_transfer_ranges = []
     def attention_shader = 'attention_tile'
     def attention_selection(_x) = [0, @position, @capacity]
+    # The words a rotary op reads its position from: the slot, unless a model
+    # gives rotary positions of their own.
+    def rope_position = @position
 
     def bits(x) = [x].pack('e').unpack1('L<')
 
@@ -381,7 +387,7 @@ module Citron
       qrot, krot = [[qg, 2*dim, heads, 'q'], [k, dim, kvheads, 'k']].map do |vec, stride, n, name|
         y = alloc(dim * n)
         record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, stride, dim,
-               meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+               meta('rope.dimension_count'), rope_position, @eps, bits(meta('rope.freq_base')))
         y
       end
       blocks = kvheads * dim / 32
